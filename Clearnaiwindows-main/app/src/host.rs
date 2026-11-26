@@ -845,6 +845,45 @@ pub fn raise_process_priority() {
     }
 }
 
+/// Started by Windows at sign-in: load nothing until the PC has settled (see `sysutil::CalmWait`), so ClearSpeak does
+/// not add its model loading to the sign-in rush. Opening the ClearSpeak window ends the wait at once.
+fn wait_for_calm_pc() {
+    #[cfg(windows)]
+    {
+        let start_now = crate::sysutil::StartNow::create();
+        let mut wait = crate::sysutil::CalmWait::default();
+        let mut prev = crate::sysutil::system_cpu_times_100ns();
+        crate::log_info!("[startup] started at sign-in: waiting for the PC to settle before loading");
+        loop {
+            let asked = match &start_now {
+                Some(ev) => ev.wait(1000),
+                None => {
+                    thread::sleep(Duration::from_secs(1));
+                    false
+                }
+            };
+            if asked {
+                crate::log_info!("[startup] window opened: starting now ({} s after sign-in)", wait.elapsed());
+                return;
+            }
+            let now = crate::sysutil::system_cpu_times_100ns();
+            let pc = match (prev, now) {
+                (Some(a), Some(b)) => crate::sysutil::system_cpu_percent(a, b),
+                _ => None,
+            };
+            prev = now;
+            if wait.second(pc) {
+                crate::log_info!(
+                    "[startup] PC settled: starting {} s after sign-in (all apps {})",
+                    wait.elapsed(),
+                    pc.map_or("unknown".to_string(), |p| format!("{p:.0}%"))
+                );
+                return;
+            }
+        }
+    }
+}
+
 pub fn run_engine() {
     if another_instance_running("Local\\ClearSpeak-engine") {
         return;
@@ -863,6 +902,9 @@ pub fn run_engine() {
         Some((_, note)) => crate::log_info!("[audio-io] {note}"),
         None => crate::log_error!("{msg}"),
     });
+    if std::env::args().any(|a| a == crate::sysutil::AT_SIGN_IN_ARG) {
+        wait_for_calm_pc();
+    }
     crate::log_info!("[clearspeakrt] engine starting");
     raise_process_priority();
     if let Some(note) = setup::take_migration_note() {

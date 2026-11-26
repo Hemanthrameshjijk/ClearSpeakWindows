@@ -14,9 +14,106 @@ pub fn take_hotkey_pressed() -> bool {
 }
 
 /// What Windows should launch at sign-in: the quoted engine exe path, started hidden in the background.
+/// `--at-sign-in` makes the engine wait until the PC has settled (see [`CalmWait`]).
 pub fn run_value(exe: &Path) -> String {
-    format!("\"{}\" --background", exe.display())
+    format!("\"{}\" --background {AT_SIGN_IN_ARG}", exe.display())
 }
+
+pub const AT_SIGN_IN_ARG: &str = "--at-sign-in";
+
+/// Started by Windows at sign-in: wait at least this long before loading anything.
+pub const SIGN_IN_MIN_WAIT_S: u32 = 20;
+/// ...and never longer than this, however busy the PC is.
+pub const SIGN_IN_MAX_WAIT_S: u32 = 120;
+/// The PC counts as settled when all apps together use less than this...
+pub const CALM_CPU_PERCENT: f32 = 50.0;
+/// ...for this many seconds in a row.
+pub const CALM_FOR_S: u32 = 10;
+
+/// The start-up wait at sign-in: Windows, the antivirus and the other startup apps all load at once, and ClearSpeak
+/// loading its models on top of that made the whole PC slow. One `second()` call per second; `true` = start now.
+#[derive(Default)]
+pub struct CalmWait {
+    elapsed: u32,
+    calm: u32,
+}
+
+impl CalmWait {
+    /// `pc_cpu`: whole-PC CPU use over the last second (`None` = unknown, counted as calm).
+    pub fn second(&mut self, pc_cpu: Option<f32>) -> bool {
+        self.elapsed += 1;
+        if pc_cpu.is_none_or(|p| p < CALM_CPU_PERCENT) {
+            self.calm += 1;
+        } else {
+            self.calm = 0;
+        }
+        self.elapsed >= SIGN_IN_MAX_WAIT_S || (self.elapsed >= SIGN_IN_MIN_WAIT_S && self.calm >= CALM_FOR_S)
+    }
+
+    pub fn elapsed(&self) -> u32 {
+        self.elapsed
+    }
+}
+
+/// Named event a window sets to end the sign-in wait at once (the agent opened ClearSpeak and wants it now).
+#[cfg(windows)]
+const START_NOW_EVENT: &str = "Local\\ClearSpeak-engine-start-now";
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateEventW(attrs: *const u8, manual_reset: i32, initial: i32, name: *const u16) -> isize;
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> isize;
+    fn SetEvent(h: isize) -> i32;
+    fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn CloseHandle(h: isize) -> i32;
+}
+
+/// The engine, waiting at sign-in: sleeps up to `ms`, returns `true` early if a window asked it to start now.
+#[cfg(windows)]
+pub struct StartNow(isize);
+
+#[cfg(windows)]
+impl StartNow {
+    pub fn create() -> Option<Self> {
+        let name: Vec<u16> = START_NOW_EVENT.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: valid NUL-terminated name; the handle is closed in Drop.
+        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        (h != 0).then_some(Self(h))
+    }
+
+    pub fn wait(&self, ms: u32) -> bool {
+        const WAIT_OBJECT_0: u32 = 0;
+        // SAFETY: the handle is owned by self and still open.
+        unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StartNow {
+    fn drop(&mut self) {
+        // SAFETY: closing our own handle once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// The window: wake an engine that is still waiting at sign-in. Does nothing if none is waiting.
+#[cfg(windows)]
+pub fn signal_start_now() {
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    let name: Vec<u16> = START_NOW_EVENT.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: valid NUL-terminated name; the handle is closed right after use.
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if h != 0 {
+            SetEvent(h);
+            CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn signal_start_now() {}
 
 /// Ends this process at once. A normal exit runs DLL detach for onnxruntime and the audio libraries, which was
 /// observed to spin and hang ("Not responding" in the background), and dropping the audio engine joins threads that
@@ -370,9 +467,36 @@ mod tests {
     #[test]
     fn run_value_quotes_the_exe_path() {
         let v = run_value(Path::new(r"C:\Users\Dev eloper\AppData\Local\ClearSpeak\clearspeakrt.exe"));
-        assert!(v.starts_with('"') && v.ends_with("\" --background"));
+        assert!(v.starts_with('"') && v.ends_with("\" --background --at-sign-in"));
         assert!(v.contains("Dev eloper"));
         assert!(v.contains("clearspeakrt.exe"));
+    }
+
+    #[test]
+    fn sign_in_wait_needs_the_minimum_then_a_calm_stretch_and_has_a_cap() {
+        // A quiet PC: starts right at the minimum wait.
+        let mut w = CalmWait::default();
+        let started = (1..=SIGN_IN_MAX_WAIT_S).find(|_| w.second(Some(10.0)));
+        assert_eq!(started, Some(SIGN_IN_MIN_WAIT_S));
+
+        // Busy for 40 s, then calm: starts after CALM_FOR_S calm seconds.
+        let mut w = CalmWait::default();
+        let started = (1..=SIGN_IN_MAX_WAIT_S).find(|&s| w.second(Some(if s <= 40 { 95.0 } else { 20.0 })));
+        assert_eq!(started, Some(40 + CALM_FOR_S));
+
+        // A calm second in the middle of a busy stretch resets the count.
+        let mut w = CalmWait::default();
+        let started = (1..=SIGN_IN_MAX_WAIT_S).find(|&s| w.second(Some(if s <= 30 || s == 35 { 90.0 } else { 20.0 })));
+        assert_eq!(started, Some(35 + CALM_FOR_S));
+
+        // Never calm: starts at the cap anyway.
+        let mut w = CalmWait::default();
+        let started = (1..=SIGN_IN_MAX_WAIT_S + 5).find(|_| w.second(Some(100.0)));
+        assert_eq!(started, Some(SIGN_IN_MAX_WAIT_S));
+
+        // CPU unknown counts as calm.
+        let mut w = CalmWait::default();
+        assert_eq!((1..=SIGN_IN_MAX_WAIT_S).find(|_| w.second(None)), Some(SIGN_IN_MIN_WAIT_S));
     }
 
     #[test]

@@ -160,6 +160,8 @@ fn connect_with_start(limit: Duration) -> Option<File> {
         return Some(f);
     }
     crate::log_info!("[clearspeakrt] engine not running; starting it");
+    // An engine started at sign-in may still be waiting for the PC to settle: the agent wants it now.
+    crate::sysutil::signal_start_now();
     start_engine();
     let t0 = Instant::now();
     while t0.elapsed() < limit {
