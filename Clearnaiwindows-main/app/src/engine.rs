@@ -134,6 +134,10 @@ pub struct LiveAudioSwitcher {
     /// is selected (like the monitor), so selecting a source later needs this
     /// to know where to start it.
     real_speaker_output_id: Mutex<Option<String>>,
+    /// Per-app capture of the call app (no cable or driver): feeds the caller path for recording and the transcript
+    /// only. Never runs at the same time as `speaker_capture`.
+    app_capture: Mutex<Option<audio_io::app_loopback::AppLoopbackTap>>,
+    caller_from_app: Arc<std::sync::atomic::AtomicU32>,
 
     mic_in_swap: SwapConsumer,
     mic_out_swap: SwapProducer,
@@ -172,6 +176,19 @@ impl LiveAudioSwitcher {
         let old = std::mem::replace(&mut *slot.lock().unwrap(), new);
         if let Some(old) = old {
             old.stop();
+        }
+    }
+
+    /// Stops the per-app caller capture, if running (and disconnects it from the caller path).
+    fn stop_app_capture(&self) {
+        let old = self.app_capture.lock().unwrap().take();
+        if let Some(tap) = old {
+            if self.speaker_capture.lock().unwrap().is_none() {
+                *self.speaker_in_swap.lock().unwrap() = None;
+            }
+            self.caller_from_app.store(0, Ordering::Relaxed);
+            tap.stop();
+            crate::log_info!("[device] caller capture from the call app stopped");
         }
     }
 }
@@ -254,6 +271,8 @@ impl LiveDeviceSwitcher for LiveAudioSwitcher {
                 let (producer, consumer) = make_ring_buffer(2.0);
                 match SpeakerSource::start(&id, producer, self.speaker_counters.clone()) {
                     Ok(capture) => {
+                        // A cable or the driver now carries the call audio: the per-app copy is not needed.
+                        self.stop_app_capture();
                         *self.speaker_in_swap.lock().unwrap() = Some(consumer);
                         Self::stop_and_replace_speaker_source(&self.speaker_capture, Some(capture));
                         log_switch("call audio source", Some(&id), t);
@@ -344,6 +363,32 @@ impl LiveDeviceSwitcher for LiveAudioSwitcher {
                 Self::stop_and_replace_render(&self.monitor_render, None);
                 crate::log_info!("[device] monitor stopped");
             }
+        }
+    }
+
+    fn set_caller_app(&self, pid: Option<u32>) {
+        if self.speaker_capture.lock().unwrap().is_some() {
+            self.stop_app_capture();
+            return; // a cable or the driver is the call source
+        }
+        let current = self.app_capture.lock().unwrap().as_ref().map(|t| (t.pid(), t.is_finished()));
+        match (pid, current) {
+            (Some(p), Some((running, false))) if p == running => {} // already capturing it
+            (Some(p), _) => {
+                self.stop_app_capture();
+                let (producer, consumer) = make_ring_buffer(2.0);
+                match audio_io::app_loopback::AppLoopbackTap::start(p, producer, self.speaker_counters.clone()) {
+                    Ok(tap) => {
+                        *self.speaker_in_swap.lock().unwrap() = Some(consumer);
+                        *self.app_capture.lock().unwrap() = Some(tap);
+                        self.caller_from_app.store(p, Ordering::Relaxed);
+                        crate::log_info!("[device] caller captured from the call app (process {p}): recorded and transcribed, not replayed");
+                    }
+                    Err(e) => crate::log_error!("[device] could not capture the call app's sound (process {p}): {e:#}"),
+                }
+            }
+            (None, Some(_)) => self.stop_app_capture(),
+            (None, None) => {}
         }
     }
 
@@ -1094,6 +1139,8 @@ pub fn start(
         speaker_capture: Mutex::new(speaker_capture),
         speaker_render: Mutex::new(speaker_render),
         real_speaker_output_id: Mutex::new(real_speaker_output_id.map(str::to_string)),
+        app_capture: Mutex::new(None),
+        caller_from_app: handles.caller_from_app.clone(),
         mic_in_swap,
         mic_out_swap,
         monitor_out_swap,
@@ -1633,6 +1680,15 @@ fn spawn_speaker_pipeline(
                     recorder_tap.gap(trimmed);
                 }
                 let started = Instant::now();
+                // Caller copied from the call app itself (no cable or driver): the agent already hears the call app
+                // directly, so this copy is only recorded and transcribed - no cleanup, nothing played, no echo
+                // reference. Costs next to nothing.
+                if handles.caller_from_app.load(Ordering::Relaxed) != 0 {
+                    caller_transcript.process(&mut frame);
+                    recorder_tap.push(&frame);
+                    handles.speaker_counters.frames_processed.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let in_peak = frame.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
 
                 let current_preset = handles.speaker_studio_preset.load();

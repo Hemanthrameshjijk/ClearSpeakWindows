@@ -193,9 +193,31 @@ struct AutoRecord {
     password_checked: bool,
     /// Recording was switched off: the transcript leaves call mode only once the last call's lines are written.
     call_mode_off_pending: bool,
+    /// The call app whose own sound is captured as the caller (no cable or driver), and when it was last seen on the
+    /// microphone.
+    caller_app: Option<(u32, std::time::Instant)>,
 }
 
+/// The call app let go of the microphone (hold, or the call ended): keep capturing its sound this long, so a hold
+/// does not stop and restart the capture.
+const CALLER_APP_GRACE: Duration = Duration::from_secs(20);
+
 impl AutoRecord {
+    /// No cable or driver for the call audio: capture the call app's own sound as the caller (recording and
+    /// transcript only), while recording is on and the app is on the microphone (plus a short grace).
+    fn caller_app_tick(&mut self, host: &Host, on: bool) {
+        let now = std::time::Instant::now();
+        match on.then(|| crate::call_log::pick_call_app(&crate::call_log::mic_user_pids())).flatten() {
+            Some((pid, _)) => self.caller_app = Some((pid, now)),
+            None => {
+                if !on || self.caller_app.is_some_and(|(_, seen)| now.duration_since(seen) > CALLER_APP_GRACE) {
+                    self.caller_app = None;
+                }
+            }
+        }
+        host.handles.device_switcher.set_caller_app(self.caller_app.map(|(pid, _)| pid));
+    }
+
     fn second(&mut self, host: &Host, calls: &mut crate::call_log::CallTracker, apps: &[String]) {
         let h = &host.handles;
         if !self.password_checked {
@@ -204,6 +226,7 @@ impl AutoRecord {
         }
         let settings = host.settings.lock().unwrap().clone();
         let on = settings.record_calls;
+        self.caller_app_tick(host, on);
         if self.armed != Some(on) {
             self.armed = Some(on);
             h.recorder.set_armed(on);
@@ -243,7 +266,7 @@ impl AutoRecord {
             _ => None,
         };
         let routed = h.recorder.caller_audio_flowing();
-        *host.record_signal.lock().unwrap() = if eyebeam && on {
+        let mut line: String = if eyebeam && on {
             if self.softphone_calls.in_call() {
                 "eyeBeam call in progress.".into()
             } else {
@@ -252,6 +275,11 @@ impl AutoRecord {
         } else {
             signal_line(on, method, api_set_up, vstate.as_ref(), routed)
         };
+        if on && h.caller_from_app.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let app = apps.iter().find(|a| crate::call_session::is_softphone(a)).or(apps.first()).map_or("the call app", |a| a.as_str());
+            line.push_str(&format!(" The caller is captured from {app} directly (no second cable needed)."));
+        }
+        *host.record_signal.lock().unwrap() = line;
         let actions = self.session.tick(&crate::call_session::Inputs {
             record_calls: on,
             mic_events: if eyebeam { &softphone_events } else { &all_events },

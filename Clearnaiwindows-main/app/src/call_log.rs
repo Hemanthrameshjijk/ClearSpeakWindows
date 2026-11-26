@@ -271,6 +271,26 @@ pub fn mic_users() -> Vec<String> {
     Vec::new()
 }
 
+/// Programs (other than ClearSpeak) streaming from a microphone right now, with their process ids.
+#[cfg(windows)]
+pub fn mic_user_pids() -> Vec<(u32, String)> {
+    let mut out = sessions::capturing_pids();
+    out.retain(|(_, n)| !is_ours(n));
+    out
+}
+
+#[cfg(not(windows))]
+pub fn mic_user_pids() -> Vec<(u32, String)> {
+    Vec::new()
+}
+
+/// Which of the programs on a microphone is the call app whose sound should be captured as the caller: a softphone
+/// (eyeBeam, X-Lite, Bria) first, otherwise the first other program. Never ClearSpeak itself.
+pub fn pick_call_app(using_mic: &[(u32, String)]) -> Option<(u32, String)> {
+    let others = || using_mic.iter().filter(|(_, n)| !is_ours(n));
+    others().find(|(_, n)| crate::call_session::is_softphone(n)).or_else(|| others().next()).cloned()
+}
+
 /// Which programs are capturing from a microphone right now: every active capture device's audio sessions in the
 /// "active" state (streaming), by the program's file name.
 #[cfg(windows)]
@@ -297,6 +317,11 @@ mod sessions {
     }
 
     pub fn capturing_apps() -> Vec<String> {
+        capturing_pids().into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Like `capturing_apps`, with each program's process id.
+    pub fn capturing_pids() -> Vec<(u32, String)> {
         let mut out = Vec::new();
         // SAFETY: COM calls on interfaces that stay alive for the call; errors end the scan of that device.
         unsafe {
@@ -313,8 +338,10 @@ mod sessions {
                         continue;
                     }
                     let Ok(s2) = s.cast::<IAudioSessionControl2>() else { continue };
-                    if let Some(name) = s2.GetProcessId().ok().filter(|&p| p != 0).and_then(exe_name) {
-                        out.push(name);
+                    if let Some(pid) = s2.GetProcessId().ok().filter(|&p| p != 0) {
+                        if let Some(name) = exe_name(pid) {
+                            out.push((pid, name));
+                        }
                     }
                 }
             }
@@ -510,6 +537,15 @@ mod tests {
         assert!(t.take_events().is_empty(), "no end, no resume");
         run(&mut t, &["eyeBeam.exe"], 5, &feats(true, "off"));
         assert_eq!(t.take_events(), [CallEvent::Resumed]);
+    }
+
+    #[test]
+    fn the_call_app_is_a_softphone_first_and_never_ours() {
+        let p = |v: &[(u32, &str)]| pick_call_app(&v.iter().map(|(i, n)| (*i, n.to_string())).collect::<Vec<_>>()).map(|(i, _)| i);
+        assert_eq!(p(&[(5, "chrome.exe"), (9, "eyeBeam.exe")]), Some(9), "the softphone wins");
+        assert_eq!(p(&[(3, "clearspeak-engine.exe"), (5, "Zoom.exe")]), Some(5), "never ours");
+        assert_eq!(p(&[(3, "clearspeak-engine.exe")]), None);
+        assert_eq!(p(&[]), None);
     }
 
     #[test]

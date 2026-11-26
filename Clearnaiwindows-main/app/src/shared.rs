@@ -168,6 +168,9 @@ pub trait LiveDeviceSwitcher: Send + Sync {
     /// ends up.
     fn set_real_speaker_output(&self, device_id: Option<String>);
     fn set_monitor_device(&self, device_id: Option<String>);
+    /// No cable or driver for the call audio: capture what process `pid` plays (per-app capture) as the caller, for
+    /// recording and the transcript only. `None` stops it. Ignored while a cable or the driver is the call source.
+    fn set_caller_app(&self, _pid: Option<u32>) {}
 
     /// Re-enumerates render/capture devices right now. Real hardware
     /// finding: devices are only enumerated once, at process startup
@@ -395,6 +398,10 @@ pub struct EngineHandles {
     pub transcript: asr_onnx::pipeline::TranscriptHandle,
     /// Call audio recording (one stereo WAV per call). Inert until the real engine replaces it.
     pub recorder: crate::call_recorder::CallRecorder,
+    /// Process id whose own sound is being captured as the caller (no cable or driver: per-app capture of the call
+    /// app), 0 = none. While non-zero the caller path only records and transcribes - the agent already hears the
+    /// call app directly, so nothing is played and no cleanup runs.
+    pub caller_from_app: Arc<std::sync::atomic::AtomicU32>,
     /// Accent voice "Auto": what the engine's male / female detector says (mirrored to the window).
     pub voice_auto: Arc<VoiceAuto>,
     pub latency_log: Arc<LatencyLog>,
@@ -492,6 +499,7 @@ impl EngineHandles {
             accent: accent_onnx::pipeline::AccentHandle::unavailable("accent engine not started"),
             transcript: asr_onnx::pipeline::TranscriptHandle::unavailable("transcript engine not started"),
             recorder: crate::call_recorder::CallRecorder::default(),
+            caller_from_app: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             voice_auto: Arc::new(VoiceAuto::default()),
             warnings: Arc::new(warnings),
             latency_log: Arc::new(LatencyLog::new(1024)),

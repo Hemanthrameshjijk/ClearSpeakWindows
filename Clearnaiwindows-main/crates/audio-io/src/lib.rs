@@ -12,6 +12,7 @@
 //! machine available) - it has only been type-checked against the `wasapi`
 //! crate's public API via `cargo check --target x86_64-pc-windows-gnu`.
 
+pub mod app_loopback;
 pub mod capture;
 pub mod devices;
 pub mod follow;
