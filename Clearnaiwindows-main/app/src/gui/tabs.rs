@@ -2776,6 +2776,16 @@ fn advanced_tab(state: &MainState, wide: bool) -> Element<'_, Message> {
     }
     processing = processing
         .push(disabled_select(state, "Accent conversion quality", "Balanced"))
+        .push(select_row(
+            state,
+            "CPU limit",
+            pick_list(&super::CPU_LIMIT_NAMES[..], Some(super::cpu_limit_name(state.settings.cpu_limit_tenths)), Message::SelectCpuLimit)
+                .padding([9, 12])
+                .text_size(13)
+                .style(style::select)
+                .into(),
+        ))
+        .push(text("How much of the PC the accent may use. The voice is the same at every limit; a lower limit leaves less room on a busy PC. Applies the next time ClearSpeak starts.").size(12).color(t.muted))
         .push(setting_row(
             state,
             "Save CPU automatically",

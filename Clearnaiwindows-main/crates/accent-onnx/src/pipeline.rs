@@ -253,20 +253,28 @@ pub struct AccentConfig {
     pub prepare_models: Option<Box<dyn FnOnce() -> Result<PathBuf, String> + Send>>,
 }
 
-/// ORT intra-op threads for the accent sessions, chosen from the machine's logical core count so the model never
-/// takes cores the audio threads need. Override: `CLEARSPEAK_ACCENT_THREADS`.
+/// ORT intra-op threads for the accent sessions. Override: `CLEARSPEAK_ACCENT_THREADS`.
 ///
-/// Above 8 cores this keeps the original rule, measured on a 12-thread PC with the full chain (Hush + Accent +
-/// AutoGain, `accent_bench live`): 4 threads -> mic-thread p99 10.5 ms (over its 10 ms deadline), 2 underruns, +747 ms
-/// added delay and an RTF close to the 0.9 pause limit; 8 threads -> p99 5.7 ms, 1 underrun, +477 ms. The smaller
-/// tiers below are ESTIMATES (leave room for ~5 audio/worker threads), NOT measured on an i3 or any other small CPU.
+/// Measured 26 Nov 2026 on a 12-thread PC (int8 converter, 100 ms pushes, `accent_bench live`, BVC + Accent +
+/// AutoGain, 20-30 s): more threads only buy RTF headroom and cost total CPU; the added delay is the same (~530 ms).
+///   1 thread: 83% of one core, RTF 0.72 | 2: 95-108%, RTF 0.49-0.57, mic p99 2.4 ms, max 6.9 ms, 0 underruns
+///   4: 114%, RTF 0.51 | 8: 139-158%, RTF 0.38-0.47, mic max 10.6 ms (the old rule on this PC)
+/// So 2 threads wherever there is room for them; 1 on a 2-3 core PC (the audio threads need the other cores). The
+/// old 4..8-thread rule dated from the fp32 converter with 50 ms pushes, when fewer threads could not keep up.
 pub fn accent_threads_for_cores(cores: usize) -> usize {
-    match cores {
-        0..=2 => 1,
-        3..=4 => cores / 2,
-        5..=8 => cores.saturating_sub(2).max(2),
-        _ => cores.saturating_sub(4).clamp(4, 8),
-    }
+    if cores <= 3 { 1 } else { 2 }
+}
+
+/// The "CPU limit" setting (tenths of a core; 0 = Auto) turned into accent threads: 1 core -> 1 thread (lightest,
+/// RTF ~0.7), 1.5 cores -> 2, 2 cores or more -> 3 (more headroom on a busy PC). Never more than half the cores.
+pub fn accent_threads_for_budget(cores: usize, budget_tenths: u8) -> usize {
+    let wanted = match budget_tenths {
+        0 => return accent_threads_for_cores(cores),
+        1..=12 => 1,
+        13..=17 => 2,
+        _ => 3,
+    };
+    wanted.min((cores / 2).max(1))
 }
 
 impl AccentConfig {
@@ -904,10 +912,20 @@ mod tests {
 
     #[test]
     fn accent_thread_tiers_by_core_count() {
-        let expect = [(0, 1), (1, 1), (2, 1), (3, 1), (4, 2), (5, 3), (6, 4), (8, 6), (9, 5), (12, 8), (16, 8), (64, 8)];
+        let expect = [(0, 1), (1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (8, 2), (12, 2), (64, 2)];
         for (cores, threads) in expect {
             assert_eq!(accent_threads_for_cores(cores), threads, "cores = {cores}");
         }
+    }
+
+    #[test]
+    fn accent_threads_follow_the_cpu_limit() {
+        assert_eq!(accent_threads_for_budget(12, 0), 2, "Auto = the core rule");
+        assert_eq!(accent_threads_for_budget(12, 10), 1);
+        assert_eq!(accent_threads_for_budget(12, 15), 2);
+        assert_eq!(accent_threads_for_budget(12, 20), 3);
+        assert_eq!(accent_threads_for_budget(4, 20), 2, "never more than half the cores");
+        assert_eq!(accent_threads_for_budget(2, 15), 1);
     }
 
     fn tone(amp: f32, n: usize) -> Vec<f32> {

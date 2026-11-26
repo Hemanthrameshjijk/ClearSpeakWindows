@@ -792,9 +792,13 @@ pub fn start(
         let app_data = bvc_assets_dir.to_path_buf();
         let mut cfg = accent_onnx::pipeline::AccentConfig::new(crate::setup::onnxruntime_dll_path(bvc_assets_dir));
         cfg.initial_voice = settings.accent_effective_voice();
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        if std::env::var_os("CLEARSPEAK_ACCENT_THREADS").is_none() {
+            cfg.threads = accent_onnx::pipeline::accent_threads_for_budget(cores, settings.cpu_limit_tenths);
+        }
         crate::log_info!(
-            "[clearspeakrt] detected {} logical cores; accent ORT threads = {}",
-            std::thread::available_parallelism().map_or(0, |n| n.get()),
+            "[clearspeakrt] detected {cores} logical cores; CPU limit {}; accent ORT threads = {}",
+            crate::settings::cpu_limit_label(settings.cpu_limit_tenths),
             cfg.threads
         );
         cfg.prepare_models = Some(Box::new(move || {

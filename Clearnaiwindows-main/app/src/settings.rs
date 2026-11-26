@@ -234,6 +234,11 @@ pub struct Settings {
     /// password). See `call_session::METHOD_*`. Default 2.
     #[serde(default = "default_record_method")]
     pub record_method: u8,
+    /// "CPU limit" (Advanced tab), in tenths of a core: 10 = 1 core (lightest), 15 = 1.5 (default), 20 = 2 cores,
+    /// 0 = Auto. Sets how many threads the accent uses; the voice itself is the same at every limit. Applies at the
+    /// next start of ClearSpeak.
+    #[serde(default = "default_cpu_limit")]
+    pub cpu_limit_tenths: u8,
     /// VICIdial (agents logged in all shift on one eyeBeam line): with these set, a recording starts when VICIdial
     /// puts a customer through to this agent and stops when that customer is gone, named with the customer's
     /// number. Empty URL = not used. Example URL: `http://dialer.local/vicidial/non_agent_api.php`.
@@ -283,6 +288,22 @@ fn default_transcript_keep_days() -> u32 {
 
 fn default_record_method() -> u8 {
     crate::call_session::METHOD_VOICE
+}
+
+pub const CPU_LIMITS: [u8; 4] = [10, 15, 20, 0];
+
+fn default_cpu_limit() -> u8 {
+    15
+}
+
+/// "1 core", "1.5 cores", "2 cores", "Auto".
+pub fn cpu_limit_label(tenths: u8) -> String {
+    match tenths {
+        0 => "Auto".to_string(),
+        10 => "1 core".to_string(),
+        t if t % 10 == 0 => format!("{} cores", t / 10),
+        t => format!("{}.{} cores", t / 10, t % 10),
+    }
 }
 
 fn default_true() -> bool {
@@ -373,6 +394,7 @@ impl Default for Settings {
             transcript_keep_days: crate::transcript_files::DEFAULT_KEEP_DAYS,
             record_calls: true,
             record_method: crate::call_session::METHOD_VOICE,
+            cpu_limit_tenths: default_cpu_limit(),
             vicidial_url: String::new(),
             vicidial_api_user: String::new(),
             vicidial_api_pass: String::new(),

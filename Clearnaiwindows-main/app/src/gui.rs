@@ -348,6 +348,8 @@ pub enum Message {
     ToggleRecordCalls(bool),
     /// Call recording tab: how calls are found (`call_session::METHOD_*`).
     SelectRecordMethod(u8),
+    /// "CPU limit" on the Advanced tab (one of `CPU_LIMIT_NAMES`); applies at the next start.
+    SelectCpuLimit(&'static str),
     /// VICIdial API fields: server address, API user, this agent's ID, and the password (typed, then saved).
     VicidialUrl(String),
     VicidialApiUser(String),
@@ -1356,6 +1358,16 @@ fn update_main(state: &mut MainState, message: Message) {
             state.settings.record_method = m;
             persist(&state.settings);
         }
+        Message::SelectCpuLimit(name) => {
+            if let Some(i) = CPU_LIMIT_NAMES.iter().position(|n| *n == name) {
+                let tenths = crate::settings::CPU_LIMITS[i];
+                if tenths != state.settings.cpu_limit_tenths {
+                    crate::log_info!("[action] CPU limit: {} (applies at the next start)", crate::settings::cpu_limit_label(tenths));
+                    state.settings.cpu_limit_tenths = tenths;
+                    persist(&state.settings);
+                }
+            }
+        }
         Message::VicidialUrl(v) => {
             state.settings.vicidial_url = v;
             persist(&state.settings);
@@ -1914,6 +1926,13 @@ fn speaker_bvc_backend_from_name(name: &str) -> Option<tse_engine::SpeakerBvcBac
 /// Every `tse_engine::BvcBackend` name, in `BvcBackend::ALL` order - a
 /// plain `[&'static str; 4]` so `pick_list` can borrow it the same way
 /// `STUDIO_PRESET_NAMES` already works for the Studio preset picker.
+/// Same order as `settings::CPU_LIMITS`.
+pub(crate) const CPU_LIMIT_NAMES: [&str; 4] = ["1 core (lightest)", "1.5 cores", "2 cores", "Auto"];
+
+pub(crate) fn cpu_limit_name(tenths: u8) -> &'static str {
+    crate::settings::CPU_LIMITS.iter().position(|t| *t == tenths).map_or("1.5 cores", |i| CPU_LIMIT_NAMES[i])
+}
+
 const BVC_BACKEND_NAMES: [&str; 4] = [
     BvcBackend::Off.name(),
     BvcBackend::Hush.name(),
