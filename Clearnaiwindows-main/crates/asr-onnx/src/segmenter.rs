@@ -226,7 +226,7 @@ mod tests {
     fn steady_noise_stops_making_lines() {
         // A minute of steady fan noise at -40 dBFS (above the quiet-speech threshold, noise removal off).
         let mut s = Segmenter::new();
-        let noise: Vec<f32> = (0..60 * 16_000).map(|i| 0.01 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0) * 1.7).collect();
+        let noise: Vec<f32> = (0..60u64 * 16_000).map(|i| 0.01 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0) * 1.7).collect();
         let ev = s.push(&noise);
         let finals = ev.iter().filter(|e| matches!(e, Event::Final(_))).count();
         assert!(finals <= 3, "steady noise kept producing lines: {finals}");

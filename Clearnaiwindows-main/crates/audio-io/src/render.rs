@@ -275,10 +275,12 @@ fn render_loop(
     let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES);
     let mut out_bytes: VecDeque<u8> = VecDeque::with_capacity(FRAME_SAMPLES * 4 * 4);
 
-    // Underruns are expected whenever nothing is feeding this device (idle, or a source that has not started);
-    // log the first one and then a summary at most every 30 s instead of a line per second.
+    // Only a gap in the middle of playing audio is an underrun (a heard glitch). Idle time - nothing feeding this
+    // device, between calls - is plain silence and is not counted. Logged at most every 30 s.
     let mut last_underrun_log: Option<std::time::Instant> = None;
     let mut underruns_since_log: u64 = 0;
+    // Plays only with a cushion queued, so a bursty source (a softphone through the driver) does not glitch.
+    let mut refill = Refill::default();
     // Output delay control: see `LatencyTrim`.
     let mut trim = LatencyTrim::default();
     let mut trims_since_log = 0u32;
@@ -344,13 +346,19 @@ fn render_loop(
         while pending.len() < available as usize {
             let start = pending.len();
             pending.resize(start + FRAME_SAMPLES, 0.0);
+            let now = std::time::Instant::now();
+            if !refill.ready(consumer.slots(), now) {
+                // Idle or refilling the cushion: this frame stays silent, and that is not a glitch.
+                continue;
+            }
             let got = pull_frame(consumer, &mut pending[start..]);
-            if got == FRAME_SAMPLES && std::mem::take(&mut trim.fade_in) {
+            if got == FRAME_SAMPLES && (std::mem::take(&mut trim.fade_in) | std::mem::take(&mut refill.fade_in)) {
                 for (i, v) in pending[start..start + TRIM_FADE].iter_mut().enumerate() {
                     *v *= i as f32 / TRIM_FADE as f32;
                 }
             }
             if got < FRAME_SAMPLES {
+                refill.ran_dry(now);
                 counters.output_underruns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 underruns_since_log += 1;
                 let due = last_underrun_log.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(30));
@@ -419,6 +427,63 @@ impl LatencyTrim {
     }
 }
 
+/// Cushion queued before playing starts again after the output ran dry (and at the very start): 20 ms.
+const REFILL_MIN: usize = FRAME_SAMPLES * 2;
+/// Largest cushion (60 ms): stays under `TRIM_ABOVE_SAMPLES`, so the delay control never fights it.
+const REFILL_MAX: usize = FRAME_SAMPLES * 6;
+/// A gap within this long of the previous one means the source is bursty: the cushion grows by one frame.
+const REFILL_GROW_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// This long without a gap gives one frame of cushion back (less delay once the source is steady).
+const REFILL_SHRINK_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Plays only from a cushion. Without it, a source that delivers in bursts (a softphone through the ClearSpeak driver
+/// hands over 20-40 ms at a time) left the device a frame short between bursts: 10 ms holes in the middle of words.
+/// After running dry the output stays silent until the cushion is queued again, then fades in. Repeated gaps grow the
+/// cushion (up to 60 ms); a steady minute shrinks it again. Waiting for the cushion is silence, not an underrun.
+struct Refill {
+    playing: bool,
+    target: usize,
+    last_dry: Option<std::time::Instant>,
+    steady_since: Option<std::time::Instant>,
+    /// Fade the next full frame in (set when playing starts again).
+    fade_in: bool,
+}
+
+impl Default for Refill {
+    fn default() -> Self {
+        Self { playing: false, target: REFILL_MIN, last_dry: None, steady_since: None, fade_in: false }
+    }
+}
+
+impl Refill {
+    /// May a frame be taken now, with `queued` samples waiting?
+    fn ready(&mut self, queued: usize, now: std::time::Instant) -> bool {
+        if !self.playing {
+            if queued < self.target {
+                return false;
+            }
+            self.playing = true;
+            self.fade_in = true;
+            self.steady_since = Some(now);
+        }
+        if self.target > REFILL_MIN && self.steady_since.is_some_and(|t| now.duration_since(t) >= REFILL_SHRINK_AFTER) {
+            self.target -= FRAME_SAMPLES;
+            self.steady_since = Some(now);
+        }
+        true
+    }
+
+    /// The output ran dry while playing (a heard gap): refill before playing again, with more cushion if gaps repeat.
+    fn ran_dry(&mut self, now: std::time::Instant) {
+        if self.last_dry.is_some_and(|t| now.duration_since(t) < REFILL_GROW_WITHIN) {
+            self.target = (self.target + FRAME_SAMPLES).min(REFILL_MAX);
+        }
+        self.last_dry = Some(now);
+        self.playing = false;
+        self.steady_since = None;
+    }
+}
+
 /// Takes one whole frame, or nothing: a frame still being written by the pipeline thread is left for the next
 /// wake-up instead of playing its first half, a hole of silence, and the second half later.
 fn pull_frame(consumer: &mut Consumer<f32>, out: &mut [f32]) -> usize {
@@ -473,6 +538,40 @@ mod tests {
         assert_eq!(dropped % FRAME_SAMPLES, 0, "whole frames only");
         assert!(trim.fade_in);
         assert_eq!(trim.check(FRAME_SAMPLES * 5, ms(800)), 0, "normal level never trimmed");
+    }
+
+    #[test]
+    fn playing_waits_for_the_cushion_and_idle_is_not_a_gap() {
+        let t0 = std::time::Instant::now();
+        let s = |n: u64| t0 + std::time::Duration::from_secs(n);
+        let mut r = Refill::default();
+        assert!(!r.ready(0, s(0)), "nothing queued: silence, not a gap");
+        assert!(!r.ready(FRAME_SAMPLES, s(0)), "one frame is not yet the cushion");
+        assert!(r.ready(REFILL_MIN, s(0)));
+        assert!(r.fade_in, "starting again fades in");
+        assert!(r.ready(FRAME_SAMPLES, s(0)), "once playing, a frame at a time is fine");
+    }
+
+    #[test]
+    fn repeated_gaps_grow_the_cushion_and_a_steady_minute_shrinks_it() {
+        let t0 = std::time::Instant::now();
+        let s = |n: u64| t0 + std::time::Duration::from_secs(n);
+        let mut r = Refill::default();
+        assert!(r.ready(REFILL_MIN, s(0)));
+        r.ran_dry(s(1));
+        assert_eq!(r.target, REFILL_MIN, "a single gap keeps the cushion");
+        assert!(!r.ready(FRAME_SAMPLES, s(1)), "refill after running dry");
+        assert!(r.ready(REFILL_MIN, s(1)));
+        for i in 0..10 {
+            r.ran_dry(s(2 + i));
+            assert!(r.ready(REFILL_MAX, s(2 + i)));
+        }
+        assert_eq!(r.target, REFILL_MAX, "bursty source: grown, but capped at 60 ms");
+        assert!(REFILL_MAX < TRIM_ABOVE_SAMPLES, "the delay trim never fights the cushion");
+        assert!(r.ready(FRAME_SAMPLES, s(80)));
+        assert_eq!(r.target, REFILL_MAX - FRAME_SAMPLES, "a steady minute gives one frame back");
+        r.ran_dry(s(200));
+        assert_eq!(r.target, REFILL_MAX - FRAME_SAMPLES, "a gap long after the last one does not grow it");
     }
 
     #[test]

@@ -919,6 +919,24 @@ mod tests {
     }
 
     #[test]
+    fn one_stalled_push_does_not_look_like_a_slow_cpu() {
+        let mut hist = VecDeque::new();
+        let mut mean = 0.0;
+        for _ in 0..SLOW_WINDOW - 1 {
+            mean = push_rtf(&mut hist, 0.4);
+        }
+        // The log line that paused the accent on an idle CPU: one push spanning a stall.
+        mean = mean.max(push_rtf(&mut hist, 10_000.0));
+        assert!(mean < SLOW_RTF, "one stall must not pause the accent, mean {mean}");
+        assert!(push_rtf(&mut hist, f32::NAN).is_finite());
+        // A PC that is really too slow still crosses the limit.
+        for _ in 0..SLOW_WINDOW {
+            mean = push_rtf(&mut hist, 1.1);
+        }
+        assert!(mean > SLOW_RTF, "sustained slowness must still pause, mean {mean}");
+    }
+
+    #[test]
     fn accent_threads_follow_the_cpu_limit() {
         assert_eq!(accent_threads_for_budget(12, 0), 2, "Auto = the core rule");
         assert_eq!(accent_threads_for_budget(12, 10), 1);
@@ -1187,11 +1205,7 @@ fn worker(sh: Arc<Shared>, mut in_cons: Consumer<f32>, mut out_prod: Producer<f3
 
         // Real-time factor over this push.
         let rtf = t0.elapsed().as_secs_f32() * 1000.0 / PUSH_MS;
-        if rtf_hist.len() == SLOW_WINDOW {
-            rtf_hist.pop_front();
-        }
-        rtf_hist.push_back(rtf);
-        let mean = rtf_hist.iter().sum::<f32>() / rtf_hist.len() as f32;
+        let mean = push_rtf(&mut rtf_hist, rtf);
         sh.rtf_milli.store((mean * 1000.0) as u32, Relaxed);
         if audio_acc >= 1000.0 {
             sh.rtf_conv_milli.store((conv_acc.as_secs_f32() * 1000.0 / audio_acc * 1000.0) as u32, Relaxed);
@@ -1228,6 +1242,20 @@ fn worker(sh: Arc<Shared>, mut in_cons: Consumer<f32>, mut out_prod: Producer<f3
             + 10.0;
         sh.latency_x10.store((lat * 10.0) as u32, Relaxed);
     }
+}
+
+/// Most one push counts for in the slow-CPU average. A single push that spans a stall (the PC sleeping or waking, a
+/// suspended process) measured RTF 208 and paused the accent for a CPU that was idle; capped, one such push moves the
+/// 50-push mean by at most ~0.03, while a PC that is really too slow still averages over the limit.
+const RTF_SAMPLE_CAP: f32 = 2.0;
+
+/// Adds one push's real-time factor to the window (capped, see [`RTF_SAMPLE_CAP`]) and returns the window's mean.
+fn push_rtf(hist: &mut VecDeque<f32>, rtf: f32) -> f32 {
+    if hist.len() == SLOW_WINDOW {
+        hist.pop_front();
+    }
+    hist.push_back(if rtf.is_finite() { rtf.min(RTF_SAMPLE_CAP) } else { RTF_SAMPLE_CAP });
+    hist.iter().sum::<f32>() / hist.len() as f32
 }
 
 /// Above-normal priority so the converter keeps its place when other apps load the CPU (no-op off Windows).
