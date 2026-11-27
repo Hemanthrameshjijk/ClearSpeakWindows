@@ -102,6 +102,49 @@ fn rtf_grid(dir: &Path) {
     }
 }
 
+/// 16-bit PCM WAV at 48 kHz (first channel), as floats.
+fn read_wav48(p: &Path) -> Vec<f32> {
+    let b = std::fs::read(p).expect("reading INPUT_WAV");
+    let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let (mut i, mut channels, mut rate, mut data) = (12, 1usize, 0u32, None);
+    while i + 8 <= b.len() {
+        let (id, len) = (&b[i..i + 4], u32_at(i + 4) as usize);
+        if id == b"fmt " {
+            channels = u16_at(i + 10) as usize;
+            rate = u32_at(i + 12);
+            assert_eq!(u16_at(i + 22), 16, "INPUT_WAV must be 16-bit PCM");
+        } else if id == b"data" {
+            data = Some(&b[i + 8..(i + 8 + len).min(b.len())]);
+        }
+        i += 8 + len + (len & 1);
+    }
+    assert_eq!(rate, 48_000, "INPUT_WAV must be 48 kHz");
+    let data = data.expect("INPUT_WAV has no data chunk");
+    data.chunks_exact(2 * channels).map(|f| i16::from_le_bytes([f[0], f[1]]) as f32 / 32768.0).collect()
+}
+
+fn write_wav48(p: &Path, x: &[f32]) {
+    let mut b = Vec::with_capacity(44 + x.len() * 2);
+    let n = (x.len() * 2) as u32;
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + n).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&48_000u32.to_le_bytes());
+    b.extend_from_slice(&96_000u32.to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&n.to_le_bytes());
+    for &v in x {
+        b.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(p, b).expect("writing SAVE_WAV");
+}
+
 fn envelope(x: &[f32], win: usize) -> Vec<f32> {
     x.chunks(win).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt()).collect()
 }
@@ -175,7 +218,17 @@ fn live(dir: &Path, threads: usize, seconds: usize) {
     let mut up = CausalUpsampler3x::new(97);
     let mut x48 = up.push(&x16);
     x48.extend(up.push(&vec![0.0; 4_000]));
-    let speech_start = 24_000 * 3;
+    let mut speech_start = 24_000 * 3;
+    // INPUT_WAV=<48 kHz 16-bit wav>: real speech instead of the built-in clip (1.5 s of silence first, 1 s after).
+    if let Some(p) = std::env::var_os("INPUT_WAV") {
+        let speech = read_wav48(Path::new(&p));
+        println!("input: {} ({:.1} s)", Path::new(&p).display(), speech.len() as f32 / 48_000.0);
+        x48 = vec![0.0; 72_000];
+        x48.extend_from_slice(&speech);
+        x48.extend(std::iter::repeat(0.0).take(48_000));
+        x48.truncate(x48.len() / 480 * 480);
+        speech_start = 72_000;
+    }
 
     // Reference run: BVC only (its own delay is subtracted from the accent run).
     let mut ns_ref = Vec::new();
@@ -191,7 +244,7 @@ fn live(dir: &Path, threads: usize, seconds: usize) {
     let mut cfg = AccentConfig::new(dll());
     cfg.models_dir = Some(dir.to_path_buf());
     cfg.threads = threads;
-    cfg.initial_voice = 1;
+    cfg.initial_voice = std::env::var("ACCENT_VOICE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let (mut stage, handle) = start(cfg);
     let t = Instant::now();
     while handle.status().state == AccentState::Loading && t.elapsed() < Duration::from_secs(60) {
@@ -242,6 +295,14 @@ fn live(dir: &Path, threads: usize, seconds: usize) {
         pct(&mut ns.clone(), 1.0) / 1e6,
         pct(&mut ns_ref.clone(), 0.5) / 1e6
     );
+    // SAVE_WAV=<prefix>: <prefix>_in.wav, <prefix>_bvc.wav (BVC only) and <prefix>_accent.wav (what the caller hears).
+    if let Some(p) = std::env::var_os("SAVE_WAV") {
+        let p = p.to_string_lossy().to_string();
+        for (name, x) in [("in", &x48), ("bvc", &out_ref), ("accent", &out)] {
+            write_wav48(Path::new(&format!("{p}_{name}.wav")), x);
+        }
+        println!("saved {p}_in.wav, {p}_bvc.wav, {p}_accent.wav");
+    }
     let win = 120;
     let ref_env = envelope(&x48[speech_start..], win);
     let (lag_ref, c_ref) = best_lag(&envelope(&out_ref[speech_start..], win), &ref_env, 400);

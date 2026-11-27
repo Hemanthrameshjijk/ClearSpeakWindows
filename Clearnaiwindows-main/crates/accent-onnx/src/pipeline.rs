@@ -636,7 +636,12 @@ struct Leveler {
     hang: u32,
 }
 
+/// The gate opens above a share of the talker's own speech level, between these two. A fixed 0.008 (-42 dB) cut the
+/// soft last words of sentences on quieter mics (a 20 dB quieter talker lost 10 of 77 phrase endings, single words
+/// were fine); the floor still keeps BVC's residue (~-51 dB) silent.
 const GATE_OPEN_RMS: f32 = 0.008;
+const GATE_FLOOR_RMS: f32 = 0.0035;
+const GATE_SHARE_OF_SPEECH: f32 = 0.12;
 const GATE_HANG_CHUNKS: u32 = 6;
 /// The gate looks at 10 ms slices (160 samples at 16 kHz), so a word starting late in a chunk opens it.
 const GATE_BLOCK: usize = 160;
@@ -663,15 +668,16 @@ impl Leveler {
     }
     fn process(&mut self, x: &mut [f32]) {
         let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt();
+        let threshold = (self.est * GATE_SHARE_OF_SPEECH).clamp(GATE_FLOOR_RMS, GATE_OPEN_RMS);
         // Speech is judged on 10 ms slices: a word that starts late in the chunk, or softly, still counts.
         let first_loud = x.chunks(GATE_BLOCK).position(|b| {
-            (b.iter().map(|v| v * v).sum::<f32>() / b.len().max(1) as f32).sqrt() > GATE_OPEN_RMS
+            (b.iter().map(|v| v * v).sum::<f32>() / b.len().max(1) as f32).sqrt() > threshold
         });
         let was_open = self.open;
         if first_loud.is_some() {
             self.open = true;
             self.hang = GATE_HANG_CHUNKS;
-            self.est += 0.05 * (rms.max(GATE_OPEN_RMS) - self.est);
+            self.est += 0.05 * (rms.max(GATE_FLOOR_RMS) - self.est);
         } else if self.open {
             self.hang = self.hang.saturating_sub(1);
             if self.hang == 0 {
@@ -968,6 +974,28 @@ mod tests {
         let mut quiet = tone(0.004, 800);
         l.process(&mut quiet);
         assert!(quiet.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn a_quiet_talkers_soft_sentence_ending_is_not_cut() {
+        let mut l = Leveler::new();
+        for _ in 0..60 {
+            let mut speech = tone(0.02, 800); // a quiet mic: speech around -37 dB
+            l.process(&mut speech);
+        }
+        // The last words, softer (-46 dB) and longer than the hangover: the old fixed gate silenced these.
+        for i in 0..GATE_HANG_CHUNKS * 2 {
+            let mut ending = tone(0.007, 800);
+            l.process(&mut ending);
+            assert!(ending.iter().any(|&v| v != 0.0), "soft ending cut after {} ms", i * 50);
+        }
+        // Afterwards BVC's residue (-51 dB) still becomes silence once the hangover ends.
+        let mut last = Vec::new();
+        for _ in 0..GATE_HANG_CHUNKS + 1 {
+            last = tone(0.004, 800);
+            l.process(&mut last);
+        }
+        assert!(last.iter().all(|&v| v == 0.0), "noise after the sentence stays silent");
     }
 
     #[test]
