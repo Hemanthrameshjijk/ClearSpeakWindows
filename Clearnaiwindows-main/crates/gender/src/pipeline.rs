@@ -1,7 +1,8 @@
 //! Mic-chain tap + worker thread. The mic thread only copies the frame into a ring (never blocks, never changes the
 //! audio); the worker, at below-normal priority, does 48 -> 16 kHz, the voice detector, and one model run per 3 s of
-//! speech (one per ~12 s once this session has decided; an answer saved
-//! from an earlier session does not count, every chunk is checked until the voice confirms or overturns it). Nothing runs, and nothing is loaded, while detection is off.
+//! speech until this session's voice is confirmed, then nothing until a reset (Re-detect, switched off and on, another
+//! person). An answer saved from an earlier session does not count: every chunk is checked until the voice confirms or
+//! overturns it. Nothing runs, and nothing is loaded, while detection is off.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -19,8 +20,6 @@ use crate::Gender;
 
 const RING_SECONDS: usize = 4;
 const RESAMPLER_TAPS: usize = 97;
-/// Once an answer is known, only every n-th chunk is checked (re-checking is for a shift change, not urgent).
-const RECHECK_EVERY: u32 = 4;
 /// Speech needed for the quick first guess (the full chunk is `chunk_s`, 3 s).
 const QUICK_S: f32 = 2.0;
 /// Vote the quick guess needs (a full chunk needs `sure` = 1.0; the shorter piece must be clearer).
@@ -206,7 +205,6 @@ fn worker(sh: Arc<Shared>, mut cons: Consumer<f32>, cfg: GenderConfig) {
     let mut gate = VoiceGate::default();
     let mut chunk_in = vec![0.0f32; FRAME_SAMPLES];
     let mut voiced: Vec<f32> = Vec::new();
-    let mut chunks_since_answer = 0u32;
 
     while !sh.stop.load(Relaxed) {
         let r = sh.reset_to.swap(255, Relaxed);
@@ -215,7 +213,6 @@ fn worker(sh: Arc<Shared>, mut cons: Consumer<f32>, cfg: GenderConfig) {
             detector = model.as_ref().map(|m| Detector::new(m.sure, known));
             voiced.clear();
             gate.reset();
-            chunks_since_answer = 0;
             quick_tried = false;
             sh.voiced_ms.store(0, Relaxed);
             // Re-assert what `reset` published: an answer from the old detector may have been written meanwhile.
@@ -267,7 +264,23 @@ fn worker(sh: Arc<Shared>, mut cons: Consumer<f32>, cfg: GenderConfig) {
             while cons.pop().is_ok() {}
             down.reset();
             gate.reset();
+            // Switched back on after an idle spell: check the voice again (the current answer stays in use meanwhile).
+            if detector.as_ref().is_some_and(Detector::confirmed) {
+                detector = model.as_ref().map(|m| Detector::new(m.sure, Gender::from_code(sh.gender.load(Relaxed))));
+                voiced.clear();
+                quick_tried = false;
+                sh.confirmed.store(false, Relaxed);
+            }
             sh.state.store(S_LISTENING, Relaxed);
+        }
+        // Decided this session: no more listening until Re-detect, Accent / Auto switched off and on, or another person
+        // signs in (each of those resets the detector). Re-checking every ~12 s of speech all shift cost CPU and never
+        // changed a confirmed answer.
+        if detector.as_ref().is_some_and(Detector::confirmed) {
+            while cons.pop().is_ok() {}
+            voiced.clear();
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
         }
         if cons.slots() < FRAME_SAMPLES {
             std::thread::sleep(Duration::from_millis(20));
@@ -303,13 +316,6 @@ fn worker(sh: Arc<Shared>, mut cons: Consumer<f32>, cfg: GenderConfig) {
             continue;
         }
         let chunk: Vec<f32> = voiced.drain(..need).collect();
-        // Only re-checks are thinned out: while the answer is just the saved guess, every chunk counts.
-        if d.confirmed() {
-            chunks_since_answer += 1;
-            if chunks_since_answer % RECHECK_EVERY != 0 {
-                continue;
-            }
-        }
         match m.score_chunk(&chunk) {
             Ok(s) => {
                 sh.last_ecapa_x100.store((s.ecapa * 100.0) as i32, Relaxed);
@@ -318,7 +324,6 @@ fn worker(sh: Arc<Shared>, mut cons: Consumer<f32>, cfg: GenderConfig) {
                     sh.gender.store(c.gender.code(), Relaxed);
                     sh.confirmed.store(true, Relaxed);
                     sh.changes.fetch_add(1, Relaxed);
-                    chunks_since_answer = 0;
                 }
             }
             Err(e) => {
