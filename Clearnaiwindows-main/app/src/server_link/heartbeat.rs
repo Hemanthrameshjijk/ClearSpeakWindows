@@ -36,6 +36,33 @@ pub struct EngineState {
     pub bvc: bool,
     pub accent: bool,
     pub accent_voice: String,
+    /// Something the engine knows is broken (incompatible PC, no virtual microphone, accent or background-voice model
+    /// stopped), in a few words; `None` when all is well.
+    pub problem: Option<String>,
+    /// The microphone path is switched on, and how many frames it has processed (a count that stops = no microphone).
+    pub mic_on: bool,
+    pub mic_frames: u64,
+    /// The CPU-saving step (0 = none).
+    pub lowend_step: u8,
+}
+
+/// The heartbeat's `state`: `error` when something is broken, `attention` when the agent has something to do or the
+/// PC is struggling (a required pre-shift check not done, CPU-saving step above 0), else `in_call` or `ok`. Pure.
+pub fn state_word(s: &EngineState, mic_stalled: bool, preshift_due: bool) -> &'static str {
+    if s.problem.is_some() || mic_stalled {
+        "error"
+    } else if preshift_due || s.lowend_step > 0 {
+        "attention"
+    } else if s.in_call {
+        "in_call"
+    } else {
+        "ok"
+    }
+}
+
+/// The microphone is on but processed nothing since the last heartbeat (missing or stopped device). Pure.
+pub fn mic_stalled(s: &EngineState, frames_before: Option<u64>) -> bool {
+    s.mic_on && frames_before.is_some_and(|f| f == s.mic_frames)
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -69,9 +96,9 @@ pub struct Reply {
 }
 
 /// The heartbeat body. Pure.
-pub fn body(s: &EngineState, policy_ver: u64, outbox: usize, license_exp: u64) -> Value {
+pub fn body(s: &EngineState, state: &str, policy_ver: u64, outbox: usize, license_exp: u64) -> Value {
     json!({
-        "state": if s.in_call { "in_call" } else { "ok" },
+        "state": state,
         "in_call": s.in_call,
         "call_app": s.call_app,
         "features": {"nc": s.nc, "bvc": s.bvc, "accent": s.accent},
@@ -162,9 +189,10 @@ fn report(client: &super::client::Client, id: &str, result: &Result<String, Stri
 }
 
 /// One heartbeat and what its answer asks for. Returns how long to wait before the next one.
-fn beat(client: &super::client::Client, state: &EngineState) -> Duration {
+fn beat(client: &super::client::Client, state: &EngineState, frames_before: Option<u64>) -> Duration {
     let policy_ver = super::policy::current().map_or(0, |p| p.ver);
-    let b = body(state, policy_ver, super::outbox::count(), license_exp());
+    let word = state_word(state, mic_stalled(state, frames_before), super::live().preshift_due);
+    let b = body(state, word, policy_ver, super::outbox::count(), license_exp());
     let r: Reply = match client.post("/v2/agent/heartbeat", &b) {
         Ok(r) => r,
         Err(super::client::CallError::Http(404, _)) => return NOT_THERE,
@@ -195,13 +223,16 @@ fn beat(client: &super::client::Client, state: &EngineState) -> Duration {
 pub fn spawn(state: Box<dyn Fn() -> EngineState + Send>) {
     let _ = std::thread::Builder::new().name("clearspeak-heartbeat".into()).spawn(move || {
         std::thread::sleep(Duration::from_secs(20));
+        let mut frames_before: Option<u64> = None;
         loop {
             // Only for a server known to speak this API (agent.json, or a policy came from it).
             let client = if super::outbox::enabled() { super::client::Client::load() } else { None };
+            let now = state();
             let wait = match client {
-                Some(client) => beat(&client, &state()),
+                Some(client) => beat(&client, &now, frames_before),
                 None => EVERY,
             };
+            frames_before = Some(now.mic_frames);
             std::thread::sleep(wait);
         }
     });
@@ -229,9 +260,26 @@ mod tests {
     }
 
     #[test]
+    fn the_state_word_puts_errors_first_then_attention() {
+        let ok = EngineState { mic_on: true, mic_frames: 100, ..Default::default() };
+        assert_eq!(state_word(&ok, false, false), "ok");
+        let call = EngineState { in_call: true, ..ok.clone() };
+        assert_eq!(state_word(&call, false, false), "in_call");
+        assert_eq!(state_word(&call, false, true), "attention", "a required pre-shift check not done");
+        assert_eq!(state_word(&EngineState { lowend_step: 2, ..call.clone() }, false, false), "attention");
+        let broken = EngineState { problem: Some("no virtual microphone".into()), lowend_step: 2, ..call.clone() };
+        assert_eq!(state_word(&broken, false, true), "error");
+        assert_eq!(state_word(&call, true, false), "error", "a stopped microphone");
+        assert!(mic_stalled(&ok, Some(100)));
+        assert!(!mic_stalled(&ok, Some(90)));
+        assert!(!mic_stalled(&ok, None), "nothing to compare with yet");
+        assert!(!mic_stalled(&EngineState { mic_on: false, ..ok }, Some(100)), "a muted / switched-off mic is not broken");
+    }
+
+    #[test]
     fn heartbeat_body_and_reply() {
-        let s = EngineState { in_call: true, call_app: "Teams".into(), nc: true, bvc: false, accent: true, accent_voice: "male 2".into() };
-        let b = body(&s, 17, 3, 1_796_000_000);
+        let s = EngineState { in_call: true, call_app: "Teams".into(), nc: true, bvc: false, accent: true, accent_voice: "male 2".into(), ..Default::default() };
+        let b = body(&s, state_word(&s, false, false), 17, 3, 1_796_000_000);
         assert_eq!(b["state"], "in_call");
         assert_eq!(b["features"], json!({"nc": true, "bvc": false, "accent": true}));
         assert_eq!(b["policy_ver"], 17);

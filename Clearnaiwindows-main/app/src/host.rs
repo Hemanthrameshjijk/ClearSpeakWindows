@@ -732,6 +732,27 @@ fn queue_device_switch(sw: Arc<dyn crate::shared::LiveDeviceSwitcher>, r: u8, id
     let _ = tx.lock().unwrap().send((sw, r, id));
 }
 
+/// What the engine knows is broken, for the Admin Server's heartbeat (`None` = nothing). Startup warnings about the
+/// virtual microphone count as "no virtual microphone" (the cable / driver is missing or could not be opened).
+fn engine_problem(host: &Host) -> Option<String> {
+    use accent_onnx::pipeline::AccentState;
+    let h = &host.handles;
+    if !host.compat.all_ok() {
+        return Some("this PC fails the compatibility check".into());
+    }
+    if h.warnings.iter().any(|w| w.contains("virtual mic")) {
+        return Some("no virtual microphone (cable or driver missing)".into());
+    }
+    if h.accent.voice() > 0 && h.accent.status().state == AccentState::Unavailable {
+        return Some("accent could not start".into());
+    }
+    let bvc_stopped = h.mic_hush_status.as_ref().is_some_and(|s| s.is_bypassed()) || h.mic_bpo_v1_status.as_ref().is_some_and(|s| s.is_bypassed());
+    if h.mic_bvc.is_on() && bvc_stopped {
+        return Some("background voice removal stopped".into());
+    }
+    None
+}
+
 /// A policy's `default` for the agent's own switches, on the PC's first run under a policy: saved as the agent's
 /// choice and switched now when the license allows.
 fn apply_policy_defaults(host: &Host, defaults: &[(String, bool)], allowed: crate::license_gate::Allowed) {
@@ -1050,6 +1071,10 @@ pub fn run_engine() {
                 let h = &host.handles;
                 let voice = h.accent.voice();
                 crate::server_link::heartbeat::EngineState {
+                    problem: engine_problem(&host),
+                    mic_on: h.mic_master_enabled.is_on(),
+                    mic_frames: h.counters.frames_processed.load(Ordering::Relaxed),
+                    lowend_step: h.perf_step.load(),
                     in_call: crate::server_link::listen::in_call(),
                     call_app: crate::server_link::heartbeat::call_app(),
                     nc: h.mic_noise.is_on(),

@@ -66,8 +66,8 @@ fn main() {
     }
     println!("6 recording: {last}  (part sizes ok: {})", recordings::part_count(wav.len() as u64) >= 1);
 
-    let state = heartbeat::EngineState { in_call: true, call_app: "Teams.exe".into(), nc: true, bvc: false, accent: true, accent_voice: "male 2".into() };
-    let r: Result<heartbeat::Reply, _> = client.post("/v2/agent/heartbeat", &heartbeat::body(&state, 0, 0, 0));
+    let state = heartbeat::EngineState { in_call: true, call_app: "Teams.exe".into(), nc: true, bvc: false, accent: true, accent_voice: "male 2".into(), ..Default::default() };
+    let r: Result<heartbeat::Reply, _> = client.post("/v2/agent/heartbeat", &heartbeat::body(&state, heartbeat::state_word(&state, false, false), 0, 0, 0));
     match r {
         Ok(rep) => {
             println!("7 heartbeat: policy_ver {} commands {:?} update {:?}", rep.policy_ver,
