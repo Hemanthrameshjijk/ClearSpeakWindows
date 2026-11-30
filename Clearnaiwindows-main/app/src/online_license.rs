@@ -10,8 +10,9 @@
 //! its whole settings at any moment, and must never overwrite a token the engine just received (or the other way).
 //! The PC's private key and the token are DPAPI-protected in that file.
 //!
-//! Server address: `CLEARSPEAK_LICENSE_URL` at run time (testing), else the one saved at activation, else the one built
-//! in (`CLEARSPEAK_LICENSE_URL` when the exe was compiled). None = activation codes are not offered.
+//! Server address: `CLEARSPEAK_LICENSE_URL` at run time (testing), else the Admin Server in
+//! `%ProgramData%\ClearSpeak\agent.json` (see `server_link::agent`), else the one saved at activation, else the one
+//! built in (`CLEARSPEAK_LICENSE_URL` when the exe was compiled). None = activation codes are not offered.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -90,6 +91,11 @@ pub fn server_url() -> String {
             return u.trim().trim_end_matches('/').to_string();
         }
     }
+    // The Admin Server the installer set up (`%ProgramData%\ClearSpeak\agent.json`).
+    let admin = crate::server_link::agent::server_url();
+    if !admin.is_empty() {
+        return admin;
+    }
     let saved = load().server_url;
     if !saved.is_empty() {
         return saved;
@@ -98,7 +104,7 @@ pub fn server_url() -> String {
 }
 
 /// Only https, except a server on this PC (testing): licenses and keys never travel in the clear.
-fn check_url(url: &str) -> Result<(), String> {
+pub(crate) fn check_url(url: &str) -> Result<(), String> {
     let (secure, host, _, _) = crate::vicidial::split_url(url).map_err(|_| "The license server address is not valid.".to_string())?;
     if secure || host == "localhost" || host == "127.0.0.1" {
         Ok(())
@@ -202,6 +208,14 @@ pub fn activate(code: &str) -> Result<String, String> {
         return Err(online::error_detail(&text).unwrap_or_else(|| format!("The license server refused (HTTP {status}).")));
     }
     let r: ActivateReply = serde_json::from_str(&text).map_err(|_| "The license server sent an answer ClearSpeak does not understand.".to_string())?;
+    let name = store_activation(url, r, &key)?;
+    crate::log_info!("[online-license] activated");
+    Ok(name)
+}
+
+/// Checks the token of an activation (or an Admin Server enrolment, same answer) and saves it with this PC's key, so
+/// check-ins start. Ok = the name the license is for.
+pub(crate) fn store_activation(url: String, r: ActivateReply, key: &DeviceKey) -> Result<String, String> {
     let p = license::token::verify(&r.token, &crate::license_key::PUBLIC_KEY, &crate::device_id::texts(), now_secs())
         .map_err(|e| format!("The license from the server does not work on this PC ({e})."))?;
     let now = now_secs();
@@ -216,7 +230,7 @@ pub fn activate(code: &str) -> Result<String, String> {
         status: "active".to_string(),
         ..Default::default()
     });
-    crate::log_info!("[online-license] activated: license {}", p.lid);
+    crate::log_info!("[online-license] license {} saved", p.lid);
     Ok(p.name)
 }
 
@@ -301,20 +315,52 @@ pub fn spawn_checkin_thread() {
     });
 }
 
-/// HTTPS POST through Windows (WinHTTP): uses the PC's proxy settings like the browser.
-mod http {
-    #[cfg(windows)]
+/// HTTPS through Windows (WinHTTP): uses the PC's proxy settings like the browser. Also used by `server_link`.
+pub(crate) mod http {
+    use std::io::Write;
+
+    /// Most a JSON answer may be (a bigger one is cut here and then fails to parse).
+    pub const MAX_TEXT: usize = 64 * 1024;
+
+    /// POST a JSON body; the status and the answer as text.
     pub fn post(url: &str, body: &[u8], headers: &[(&str, &str)]) -> Result<(u32, String), String> {
-        win::post(url, body, headers)
+        let mut out = Vec::new();
+        let code = send("POST", url, body, "application/json", headers, &mut out, MAX_TEXT)?;
+        Ok((code, String::from_utf8_lossy(&out).into_owned()))
+    }
+
+    /// Any request: `content_type` empty = no Content-Type header (a GET). The answer's bytes go to `sink`. Past `max`
+    /// bytes a small answer (`max` under 1 MB) is cut off there, a bigger one (a download) is an error, so a cut-off
+    /// file is never taken for a whole one.
+    #[cfg(windows)]
+    pub fn send(
+        method: &str,
+        url: &str,
+        body: &[u8],
+        content_type: &str,
+        headers: &[(&str, &str)],
+        sink: &mut dyn Write,
+        max: usize,
+    ) -> Result<u32, String> {
+        win::send(method, url, body, content_type, headers, sink, max)
     }
 
     #[cfg(not(windows))]
-    pub fn post(_url: &str, _body: &[u8], _headers: &[(&str, &str)]) -> Result<(u32, String), String> {
+    pub fn send(
+        _method: &str,
+        _url: &str,
+        _body: &[u8],
+        _content_type: &str,
+        _headers: &[(&str, &str)],
+        _sink: &mut dyn Write,
+        _max: usize,
+    ) -> Result<u32, String> {
         Err("not supported on this platform".into())
     }
 
     #[cfg(windows)]
     mod win {
+        use std::io::Write;
         type Handle = isize;
 
         #[link(name = "winhttp")]
@@ -346,7 +392,8 @@ mod http {
         const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
         const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
         const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-        const MAX_BODY: usize = 64 * 1024;
+        /// Answers up to this size are small (JSON): cut off past `max` like before, never an error.
+        const SMALL: usize = 1_000_000;
 
         fn wide(s: &str) -> Vec<u16> {
             s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -381,29 +428,43 @@ mod http {
             }
         }
 
-        pub fn post(url: &str, body: &[u8], extra: &[(&str, &str)]) -> Result<(u32, String), String> {
+        pub fn send(
+            method: &str,
+            url: &str,
+            body: &[u8],
+            content_type: &str,
+            extra: &[(&str, &str)],
+            sink: &mut dyn Write,
+            max: usize,
+        ) -> Result<u32, String> {
             let (secure, host, port, path) = crate::vicidial::split_url(url)?;
             let null = std::ptr::null();
-            let mut headers = String::from("Content-Type: application/json\r\n");
+            let mut headers = String::new();
+            if !content_type.is_empty() {
+                headers.push_str(&format!("Content-Type: {content_type}\r\n"));
+            }
             for (k, v) in extra {
                 headers.push_str(&format!("{k}: {v}\r\n"));
             }
             let headers = wide(&headers);
+            let hdr_len = (headers.len() - 1) as u32;
+            // A big upload or download needs longer than a check-in.
+            let long = body.len() > SMALL || max > SMALL;
+            let (send_ms, recv_ms) = if long { (120_000, 120_000) } else { (10_000, 15_000) };
             // SAFETY: every pointer is a NUL-terminated UTF-16 string (or `body`) that outlives the call, or null where
             // allowed; handles are closed by `H` in reverse order of creation.
             unsafe {
                 let session = check(WinHttpOpen(wide("ClearSpeak").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null, null, 0), "open")?;
-                WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 15_000);
+                WinHttpSetTimeouts(session.0, 10_000, 10_000, send_ms, recv_ms);
                 let conn = check(WinHttpConnect(session.0, wide(&host).as_ptr(), port, 0), "connect")?;
                 let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
                 let req = check(
-                    WinHttpOpenRequest(conn.0, wide("POST").as_ptr(), wide(&path).as_ptr(), null, null, std::ptr::null(), flags),
+                    WinHttpOpenRequest(conn.0, wide(method).as_ptr(), wide(&path).as_ptr(), null, null, std::ptr::null(), flags),
                     "request",
                 )?;
-                ok(
-                    WinHttpSendRequest(req.0, headers.as_ptr(), (headers.len() - 1) as u32, body.as_ptr(), body.len() as u32, body.len() as u32, 0),
-                    "send",
-                )?;
+                let hdr_ptr = if hdr_len > 0 { headers.as_ptr() } else { null };
+                let body_ptr = if body.is_empty() { std::ptr::null() } else { body.as_ptr() };
+                ok(WinHttpSendRequest(req.0, hdr_ptr, hdr_len, body_ptr, body.len() as u32, body.len() as u32, 0), "send")?;
                 ok(WinHttpReceiveResponse(req.0, std::ptr::null_mut()), "receive")?;
                 let mut code = 0u32;
                 let mut len = 4u32;
@@ -418,17 +479,24 @@ mod http {
                     ),
                     "status",
                 )?;
-                let mut out = Vec::new();
-                let mut buf = [0u8; 4096];
+                let mut total = 0usize;
+                let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     let mut n = 0u32;
                     ok(WinHttpReadData(req.0, buf.as_mut_ptr(), buf.len() as u32, &mut n), "read")?;
-                    if n == 0 || out.len() > MAX_BODY {
+                    if n == 0 {
                         break;
                     }
-                    out.extend_from_slice(&buf[..n as usize]);
+                    if total + n as usize > max {
+                        if max > SMALL {
+                            return Err("the answer is bigger than expected".into());
+                        }
+                        break;
+                    }
+                    total += n as usize;
+                    sink.write_all(&buf[..n as usize]).map_err(|e| format!("write failed: {e}"))?;
                 }
-                Ok((code, String::from_utf8_lossy(&out).into_owned()))
+                Ok(code)
             }
         }
     }
