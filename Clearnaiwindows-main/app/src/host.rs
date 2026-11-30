@@ -613,6 +613,9 @@ impl Host {
                 crate::log_info!("[action] transcript cleared");
                 h.transcript.clear()
             }
+            ClientMsg::Quit if !crate::tray::quit_allowed() => {
+                crate::log_info!("[action] quit refused: the admin's policy keeps ClearSpeak running");
+            }
             ClientMsg::Quit => {
                 crate::log_info!("[action] quit");
                 self.quit()
@@ -727,6 +730,37 @@ fn queue_device_switch(sw: Arc<dyn crate::shared::LiveDeviceSwitcher>, r: u8, id
         Mutex::new(tx)
     });
     let _ = tx.lock().unwrap().send((sw, r, id));
+}
+
+/// A policy's `default` for the agent's own switches, on the PC's first run under a policy: saved as the agent's
+/// choice and switched now when the license allows.
+fn apply_policy_defaults(host: &Host, defaults: &[(String, bool)], allowed: crate::license_gate::Allowed) {
+    let h = &host.handles;
+    let mut s = host.settings.lock().unwrap_or_else(|p| p.into_inner());
+    for (feature, on) in defaults {
+        let on = *on;
+        match feature.as_str() {
+            "nc" => {
+                s.mic_noise_on = on;
+                h.mic_noise.set(on && allowed.nc);
+            }
+            "bvc" => {
+                s.mic_bvc_on = on;
+                if !on || allowed.bvc {
+                    h.mic_bvc.set(on && allowed.bvc);
+                }
+            }
+            "accent" => {
+                s.accent_on = on;
+                h.accent.set_voice(if on && allowed.accent { s.accent_voice_index() } else { 0 });
+            }
+            _ => continue,
+        }
+        crate::log_info!("[server] policy default: {feature} {}", if on { "on" } else { "off" });
+    }
+    if let Err(e) = settings::save(&s) {
+        crate::log_error!("[server] could not save the policy defaults: {e:#}");
+    }
 }
 
 /// `last` = each path's processed-frame count a second ago (mic, call audio).
@@ -1058,6 +1092,10 @@ pub fn run_engine() {
                     crate::license_gate::restore(&host.handles, prev, allowed, &settings);
                 }
                 crate::license_gate::force_on(&host.handles, rules.forced(licensed), &settings);
+                // The first policy on this PC: its defaults for the agent's own switches (once).
+                if let Some(defaults) = crate::server_link::policy::take_first_defaults() {
+                    apply_policy_defaults(&host, &defaults, allowed);
+                }
                 before = Some(allowed);
             }
         });
@@ -1086,6 +1124,9 @@ pub fn run_engine() {
                         crate::tray::TrayAction::Open => open_window(ipc::ShowMode::Panel),
                         crate::tray::TrayAction::OpenFull => open_window(ipc::ShowMode::Full),
                         crate::tray::TrayAction::ToggleMute => toggle_mute(&host),
+                        crate::tray::TrayAction::Quit if !crate::tray::quit_allowed() => {
+                            crate::log_info!("[action] quit refused: the admin's policy keeps ClearSpeak running");
+                        }
                         crate::tray::TrayAction::Quit => {
                             for line in calls.end(&call_stats(&host.handles)) {
                                 crate::log_info!("{line}");

@@ -77,13 +77,32 @@ pub fn sign_out() {
 }
 
 /// The policy's feature modes now (all "agent's choice" without a server or a valid policy). Called by the engine's
-/// license gate every few seconds; also tells the window.
+/// license gate every few seconds; also tells the window what the policy's settings mean for it (Quit, pre-shift)
+/// and the tray whether Quit is allowed.
 pub fn rules_now() -> crate::license_gate::Rules {
-    let rules = if has_server() { policy::current().map(|p| p.rules()).unwrap_or_default() } else { Default::default() };
-    if live().rules != rules {
-        update_live(|l| l.rules = rules);
+    let policy = if has_server() { policy::current() } else { None };
+    let rules = policy.as_ref().map(|p| p.rules()).unwrap_or_default();
+    let s = policy.map(|p| p.settings).unwrap_or_default();
+    let no_quit = !s.can_quit;
+    let hide_preshift = s.preshift == "off";
+    // Read only when the policy asks for it (one small file every few seconds).
+    let preshift_due = s.preshift == "required" && !crate::voice_test::preshift_passed_today();
+    crate::tray::set_quit_allowed(!no_quit);
+    let l = live();
+    if l.rules != rules || l.no_quit != no_quit || l.hide_preshift != hide_preshift || l.preshift_due != preshift_due {
+        update_live(|l| {
+            l.rules = rules;
+            l.no_quit = no_quit;
+            l.hide_preshift = hide_preshift;
+            l.preshift_due = preshift_due;
+        });
     }
     rules
+}
+
+/// Quitting is allowed (the policy's `can_quit`; always without a policy).
+pub fn quit_allowed() -> bool {
+    !live().no_quit
 }
 
 /// `%LOCALAPPDATA%\ClearSpeak\<name>`: where the link keeps its own files (never in settings.json, which the window

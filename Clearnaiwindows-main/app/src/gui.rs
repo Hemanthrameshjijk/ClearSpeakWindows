@@ -1179,7 +1179,8 @@ fn update_main(state: &mut MainState, message: Message) {
                 persist(&state.settings);
             }
         }
-        Message::OpenVoiceTest => state.voice_test.open = true,
+        // The admin's policy can switch the pre-shift check off.
+        Message::OpenVoiceTest => state.voice_test.open = !state.handles.server().hide_preshift,
         Message::CloseVoiceTest => {
             crate::voice_test::stop_playback();
             state.voice_test.playing = None;

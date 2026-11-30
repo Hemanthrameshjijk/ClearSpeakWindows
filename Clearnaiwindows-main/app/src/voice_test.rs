@@ -76,6 +76,40 @@ fn history_path() -> PathBuf {
     crate::setup::app_data_dir().join("preshift_history.jsonl")
 }
 
+/// A pre-shift check passed (Pass, or Check with something to look at) at or after `since` (unix s), in the history
+/// file's text. Pure.
+pub fn passed_since(history: &str, since: u64) -> bool {
+    #[derive(Deserialize)]
+    struct Line {
+        at: u64,
+        verdict: crate::preshift::Verdict,
+    }
+    history
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Line>(l).ok())
+        .any(|l| l.at >= since && l.verdict != crate::preshift::Verdict::Fail)
+}
+
+/// Unix seconds of this PC's last local midnight.
+pub fn local_midnight(now: u64) -> u64 {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetLocalTime only fills the struct it returns.
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        now.saturating_sub(t.wHour as u64 * 3600 + t.wMinute as u64 * 60 + t.wSecond as u64)
+    }
+    #[cfg(not(windows))]
+    {
+        now - now % 86_400
+    }
+}
+
+/// A pre-shift check passed today on this PC (for a policy that requires one).
+pub fn preshift_passed_today() -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    std::fs::read_to_string(history_path()).is_ok_and(|t| passed_since(&t, local_midnight(now)))
+}
+
 /// One line per pre-shift check, kept for a later report to the supervisor (nothing is sent anywhere today).
 #[derive(Serialize)]
 struct HistoryLine<'a> {
@@ -718,6 +752,17 @@ fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pre_shift_check_passed_today_is_found() {
+        let line = |at: u64, v: &str| format!("{{\"at\":{at},\"verdict\":\"{v}\",\"device\":\"d\",\"org\":\"\",\"uid\":\"\",\"checks\":[]}}\n");
+        let h = format!("{}{}{}", line(100, "Pass"), line(500, "Fail"), line(600, "Warn"));
+        assert!(passed_since(&h, 50));
+        assert!(passed_since(&h, 550), "a Check result counts as passed");
+        assert!(!passed_since(&h, 601), "nothing since");
+        assert!(!passed_since(&line(500, "Fail"), 200), "a failed check does not count");
+        assert!(!passed_since("", 0));
+    }
 
     #[test]
     fn level_match_brings_quiet_and_loud_to_the_same_level() {

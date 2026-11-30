@@ -1114,6 +1114,19 @@ fn server_banner(state: &MainState) -> Element<'_, Message> {
                 .style(container::rounded_box),
         );
     }
+    if sv.preshift_due {
+        let go = btn(text("Pre-shift check").size(12)).padding([4, 10]).style(style::primary).on_press(Message::OpenVoiceTest);
+        col = col.push(
+            container(
+                row![text("Your admin asks for a pre-shift check today. Run it before your first call.").size(13).width(Length::Fill), go]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(container::rounded_box),
+        );
+    }
     if sv.listening {
         col = col.push(container(text("\u{25CF} Supervisor listening").size(13)).padding(10).width(Length::Fill).style(container::rounded_box));
     }
@@ -1516,7 +1529,11 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
             .on_press(Message::OpenVoiceTest)
             .style(style::outline);
 
-            let mut body = column![profile_row, voice, test_voice, refresh].spacing(12);
+            let mut body = if state.handles.server().hide_preshift {
+                column![profile_row, voice, refresh].spacing(12)
+            } else {
+                column![profile_row, voice, test_voice, refresh].spacing(12)
+            };
             if state.settings.exposure_meter_on && state.settings.call_audio_on {
                 body = body.push(exposure_text(state, 12.0));
             }

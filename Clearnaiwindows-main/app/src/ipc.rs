@@ -191,6 +191,12 @@ pub struct ServerWire {
     pub update: Option<UpdateWire>,
     /// Goes up each time the admin signs this PC out (`sign_out` command): the window does its Sign out too.
     pub sign_out_gen: u32,
+    /// The policy says the agent may not quit ClearSpeak (`can_quit: false`): no Quit in the tray.
+    pub no_quit: bool,
+    /// The policy switched the pre-shift check off (`preshift: "off"`): its button is hidden.
+    pub hide_preshift: bool,
+    /// The policy requires a pre-shift check (`preshift: "required"`) and none has passed today: a banner asks for it.
+    pub preshift_due: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

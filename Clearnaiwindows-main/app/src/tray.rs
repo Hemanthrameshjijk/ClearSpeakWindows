@@ -97,6 +97,17 @@ pub fn stop() {
     win::stop();
 }
 
+/// The admin's policy may forbid quitting (`can_quit: false`): the tray's Quit is greyed out and ignored.
+static QUIT_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_quit_allowed(on: bool) {
+    QUIT_ALLOWED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn quit_allowed() -> bool {
+    QUIT_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(not(windows))]
 pub fn start() {}
 #[cfg(not(windows))]
@@ -185,7 +196,14 @@ mod win {
             }));
             THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
             let mut msg: Msg = std::mem::zeroed();
+            let mut quit_shown = true;
             while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                // Checked before each message is handled, so the menu a right-click opens is already up to date.
+                let allowed = super::quit_allowed();
+                if allowed != quit_shown {
+                    quit_shown = allowed;
+                    quit.set_enabled(allowed);
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

@@ -96,6 +96,30 @@ impl Policy {
     }
 }
 
+/// The `default` of each feature the agent switches (mode `agent`), for a PC that has no switch state of its own yet.
+/// Pure.
+pub fn defaults(p: &Policy) -> Vec<(String, bool)> {
+    p.features
+        .iter()
+        .filter(|(k, r)| matches!(k.as_str(), "nc" | "bvc" | "accent") && mode_of(&r.mode) == Mode::Agent)
+        .filter_map(|(k, r)| r.default.map(|d| (k.clone(), d)))
+        .collect()
+}
+
+const DEFAULTS_DONE: &str = "policy_defaults_done";
+
+/// The feature defaults to apply, once per PC: the first time a policy is in force here (the first run after
+/// enrolment), before the agent has switched anything under it. `None` afterwards, and without a policy.
+pub fn take_first_defaults() -> Option<Vec<(String, bool)>> {
+    let marker = super::local_file(DEFAULTS_DONE)?;
+    if marker.exists() {
+        return None;
+    }
+    let p = current()?;
+    let _ = super::write_atomic(&marker, p.ver.to_string().as_bytes());
+    Some(defaults(&p))
+}
+
 /// What the policy is checked against: the key that signed the current license token, and who that token is for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Anchor {
@@ -273,6 +297,21 @@ pub(crate) mod tests {
         assert_eq!(choose(Some(&held), &make(17, "dev1", "{}", &SECRET), &a), Err(Rejected::Older));
         assert_eq!(choose(Some(&held), &make(18, "dev1", "{}", &SECRET), &a).unwrap().ver, 18);
         assert_eq!(choose(None, &make(1, "dev1", "{}", &SECRET), &a).unwrap().ver, 1);
+    }
+
+    #[test]
+    fn defaults_only_for_the_agents_own_switches() {
+        let t = make(
+            1,
+            "dev1",
+            r#"{"nc":{"mode":"agent","default":true},"bvc":{"mode":"on","default":false},"accent":{"mode":"agent","default":false},"x":{"mode":"agent","default":true}}"#,
+            &SECRET,
+        );
+        let p = verify(&t, &anchor()).unwrap();
+        assert_eq!(defaults(&p), vec![("accent".to_string(), false), ("nc".to_string(), true)]);
+        let none = verify(&make(1, "dev1", r#"{"nc":{"mode":"agent"}}"#, &SECRET), &anchor()).unwrap();
+        assert!(defaults(&none).is_empty(), "no default given: nothing changes");
+        assert!(PolicySettings::default().can_quit && PolicySettings::default().preshift == "optional");
     }
 
     #[test]
