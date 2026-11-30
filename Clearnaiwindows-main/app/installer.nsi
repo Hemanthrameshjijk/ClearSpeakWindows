@@ -52,6 +52,7 @@ SetCompressor /SOLID lzma
 !include LogicLib.nsh
 !include x64.nsh
 !include WinVer.nsh
+!include FileFunc.nsh
 
 ; The VB-CABLE installer arguments. Empty = VB-Audio's own installer window (click "Install Driver"); this is the
 ; verified-safe default. The community-reported silent switches are `-i -h` (VB-Audio does not document them, and
@@ -188,6 +189,34 @@ Section "Install"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
+SectionEnd
+
+; Admin Server (optional): `ClearSpeak-Setup.exe /SERVER=https://clearspeak.company.local /ENROLL=CSE1-...`, or an
+; agent.json from the Admin Server's Downloads page placed next to the installer, writes
+; %ProgramData%\ClearSpeak\agent.json (the app only reads it). Without either, nothing is written and an agent.json from
+; an earlier install is kept.
+Section "Admin Server address"
+  ReadEnvStr $R3 PROGRAMDATA
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/SERVER=" $R1
+  ${If} ${Errors}
+    StrCpy $R1 ""
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $R0 "/ENROLL=" $R2
+  ${If} ${Errors}
+    StrCpy $R2 ""
+  ${EndIf}
+  ${If} $R1 != ""
+    CreateDirectory "$R3\ClearSpeak"
+    FileOpen $R4 "$R3\ClearSpeak\agent.json" w
+    FileWrite $R4 '{"server_url": "$R1", "enroll_token": "$R2"}$\r$\n'
+    FileClose $R4
+  ${ElseIf} ${FileExists} "$EXEDIR\agent.json"
+    CreateDirectory "$R3\ClearSpeak"
+    CopyFiles /SILENT "$EXEDIR\agent.json" "$R3\ClearSpeak\agent.json"
+  ${EndIf}
 SectionEnd
 
 Section "VB-CABLE Virtual Audio Driver"
