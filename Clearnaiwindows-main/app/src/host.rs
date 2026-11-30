@@ -732,6 +732,23 @@ fn queue_device_switch(sw: Arc<dyn crate::shared::LiveDeviceSwitcher>, r: u8, id
     let _ = tx.lock().unwrap().send((sw, r, id));
 }
 
+/// Mic-path frames dropped plus capture gaps so far (a call's dropouts are the difference over the call).
+fn dropout_count(h: &EngineHandles) -> u64 {
+    h.counters.dropped_frames.load(Ordering::Relaxed) + h.counters.capture_gaps.load(Ordering::Relaxed)
+}
+
+/// The `call.quality` event of a call that just ended (nothing without an Admin Server).
+fn add_call_quality(h: &EngineHandles, call_id: &str, dropouts_from: u64) {
+    if !crate::server_link::outbox::enabled() {
+        return;
+    }
+    let pct = dsp_core::compute_percentiles(h.latency_log.snapshot());
+    let acc = h.accent.status();
+    let rtf = (acc.voice > 0 && acc.rtf > 0.0).then_some(acc.rtf);
+    let dropouts = dropout_count(h).saturating_sub(dropouts_from);
+    crate::server_link::outbox::add("call.quality", crate::server_link::events::call_quality(call_id, &pct, dropouts, rtf));
+}
+
 /// What the engine knows is broken, for the Admin Server's heartbeat (`None` = nothing). Startup warnings about the
 /// virtual microphone count as "no virtual microphone" (the cable / driver is missing or could not be opened).
 fn engine_problem(host: &Host) -> Option<String> {
@@ -1142,6 +1159,7 @@ pub fn run_engine() {
             let mut watch = crate::diag::StateWatch::default();
             let (mut cpu_sum, mut cpu_max, mut cpu_n) = (0.0f32, 0.0f32, 0u32);
             let (mut perf_sum, mut perf_n) = (0.0f32, 0u32);
+            let mut quality_from: Option<u64> = None;
             loop {
                 thread::sleep(Duration::from_millis(100));
                 for action in crate::tray::take_actions() {
@@ -1178,8 +1196,17 @@ pub fn run_engine() {
                     for line in calls.tick(&apps, call_features(&host.handles), &call_stats(&host.handles)) {
                         crate::log_info!("{line}");
                     }
+                    // Dropped frames and capture gaps at the start of the call, for its `call.quality` event.
+                    if calls.in_call() && quality_from.is_none() {
+                        quality_from = Some(dropout_count(&host.handles));
+                    }
                     for s in calls.take_summaries() {
+                        let from = quality_from.take().unwrap_or_else(|| dropout_count(&host.handles));
                         crate::server_link::outbox::add("call.summary", crate::server_link::events::call_summary(&s));
+                        add_call_quality(&host.handles, &s.call_id, from);
+                    }
+                    if calls.in_call() && quality_from.is_none() {
+                        quality_from = Some(dropout_count(&host.handles)); // a new call started in the same second
                     }
                     // For the Admin Server's heartbeat and live listen (cheap stores; nothing reads them without one).
                     crate::server_link::listen::set_in_call(calls.in_call());

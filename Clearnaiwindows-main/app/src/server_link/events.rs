@@ -25,6 +25,23 @@ pub fn call_summary(s: &crate::call_log::CallSummary) -> Value {
     })
 }
 
+/// `call.quality` at call end. The latencies are the mic path's processing time per 10 ms frame over its recent
+/// window (what the engine measures cheaply), `dropouts` the frames dropped plus capture gaps during the call, and
+/// `accent_rtf` the accent's real-time factor at the end (only while the accent was on). Pure.
+pub fn call_quality(call_id: &str, p: &dsp_core::Percentiles, dropouts: u64, accent_rtf: Option<f32>) -> Value {
+    let ms = |ns: u64| (ns as f64 / 1e4).round() / 100.0;
+    let mut v = json!({"call_id": call_id, "dropouts": dropouts});
+    if p.sample_count > 0 {
+        v["latency_p50_ms"] = json!(ms(p.p50_ns));
+        v["latency_p95_ms"] = json!(ms(p.p95_ns));
+        v["latency_p99_ms"] = json!(ms(p.p99_ns));
+    }
+    if let Some(r) = accent_rtf {
+        v["accent_rtf"] = json!((r as f64 * 100.0).round() / 100.0);
+    }
+    v
+}
+
 /// The first number in a check's readable value ("-22 dB" -> -22, "0.4%" -> 0.4, "3 in 20 s" -> 3).
 pub fn leading_number(text: &str) -> Option<f64> {
     let t = text.trim_start();
@@ -107,6 +124,20 @@ mod tests {
         assert_eq!(v["accent_voice"], "American male 2");
         assert_eq!(v["mic"], "Headset");
         assert_eq!(v["apps"][0], "ms-teams.exe");
+    }
+
+    #[test]
+    fn call_quality_has_the_contract_fields() {
+        let p = dsp_core::Percentiles { p50_ns: 1_234_000, p95_ns: 2_500_000, p99_ns: 4_000_000, sample_count: 10, ..Default::default() };
+        let v = call_quality("c1", &p, 3, Some(0.6543));
+        assert_eq!(v["call_id"], "c1");
+        assert_eq!(v["latency_p50_ms"], 1.23);
+        assert_eq!(v["latency_p95_ms"], 2.5);
+        assert_eq!(v["latency_p99_ms"], 4.0);
+        assert_eq!(v["dropouts"], 3);
+        assert_eq!(v["accent_rtf"], 0.65);
+        let empty = call_quality("c2", &dsp_core::Percentiles::default(), 0, None);
+        assert!(empty.get("latency_p50_ms").is_none() && empty.get("accent_rtf").is_none(), "nothing measured: left out");
     }
 
     #[test]
