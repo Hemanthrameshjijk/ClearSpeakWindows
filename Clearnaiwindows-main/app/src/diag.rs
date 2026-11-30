@@ -108,7 +108,7 @@ pub fn settings_line(s: &Settings) -> String {
 }
 
 #[cfg(windows)]
-fn windows_version() -> String {
+pub fn windows_version() -> String {
     use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
     let mut v = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
     // SAFETY: RtlGetVersion fills the struct whose size is set above.
@@ -121,7 +121,7 @@ fn windows_version() -> String {
 }
 
 #[cfg(not(windows))]
-fn windows_version() -> String {
+pub fn windows_version() -> String {
     std::env::consts::OS.to_string()
 }
 

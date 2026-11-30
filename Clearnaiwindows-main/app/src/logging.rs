@@ -240,6 +240,11 @@ fn system_no(roots: &[PathBuf], owner: &str) -> Option<u32> {
 
 /// The share folders, in the order they are tried (empty: logs stay local).
 fn share_roots() -> Vec<PathBuf> {
+    // An Admin Server whose policy takes the logs (`server_link::logs`): they stay local and are uploaded instead.
+    // Without a server nothing changes.
+    if crate::server_link::logs::replace_shares() {
+        return Vec::new();
+    }
     match std::env::var("CLEARSPEAK_LOG_SHARE") {
         Ok(list) => list.split(';').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect(),
         Err(_) => DEFAULT_LOG_SHARES.iter().map(PathBuf::from).collect(),

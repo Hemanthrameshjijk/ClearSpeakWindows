@@ -304,12 +304,14 @@ fn mic_boost_control(state: &MainState, label_size: f32) -> Element<'static, Mes
 
 /// What the license allows on this PC now: nothing before sign-in.
 fn allowed(state: &MainState) -> crate::license_gate::Allowed {
-    crate::license_gate::allowed(&state.license_status)
+    super::feature_allowed(state)
 }
 
 /// Why a feature is locked, in a few words.
 fn locked_reason(state: &MainState) -> &'static str {
-    if matches!(state.license_status, license::Status::Licensed(_)) {
+    if matches!(state.license_status, license::Status::Licensed(_)) && state.handles.server().rules.any_off() {
+        "Turned off by your admin, or not in your license"
+    } else if matches!(state.license_status, license::Status::Licensed(_)) {
         "Not included in your license"
     } else {
         "Sign in to use this"
@@ -1082,14 +1084,50 @@ fn narrow_layout(state: &MainState, win_w: f32) -> Element<'_, Message> {
 
 /// Red banner listing the current problems (nothing when there are none). Shown on every tab.
 fn alert_banner(state: &MainState) -> Element<'_, Message> {
+    let server = server_banner(state);
     if state.alerts.is_empty() {
-        return column![].into();
+        return server;
     }
     let mut col = column![].spacing(4);
     for a in &state.alerts {
         col = col.push(text(format!("\u{26A0} {}", a.text)).size(13));
     }
-    container(col).padding(10).width(Length::Fill).style(container::danger).into()
+    column![container(col).padding(10).width(Length::Fill).style(container::danger), server].spacing(8).into()
+}
+
+/// The Admin Server's notes: its messages (until dismissed), "Supervisor listening" and an update to install.
+/// Nothing without a server.
+fn server_banner(state: &MainState) -> Element<'_, Message> {
+    let sv = state.handles.server();
+    let mut col = column![].spacing(6);
+    let fresh: Vec<(u32, String)> = sv.messages.iter().filter(|(n, _)| *n > state.admin_dismissed).cloned().collect();
+    if let Some(last) = fresh.last().map(|(n, _)| *n) {
+        let mut msgs = column![].spacing(2).width(Length::Fill);
+        for (_, m) in fresh {
+            msgs = msgs.push(text(format!("From your admin: {m}")).size(13));
+        }
+        let dismiss = btn(text("Dismiss").size(12)).padding([4, 10]).style(style::outline).on_press(Message::DismissAdminMessage(last));
+        col = col.push(
+            container(row![msgs, dismiss].spacing(10).align_y(iced::Alignment::Center))
+                .padding(10)
+                .width(Length::Fill)
+                .style(container::rounded_box),
+        );
+    }
+    if sv.listening {
+        col = col.push(container(text("\u{25CF} Supervisor listening").size(13)).padding(10).width(Length::Fill).style(container::rounded_box));
+    }
+    if let Some(u) = sv.update {
+        let mut line = column![text(format!("Update available: ClearSpeak {}", u.version)).size(13)].spacing(2).width(Length::Fill);
+        if !u.notes.trim().is_empty() {
+            line = line.push(text(u.notes.trim().to_string()).size(12));
+        }
+        let go = btn(text("Update now").size(12)).padding([4, 10]).style(style::primary).on_press(Message::UpdateNow);
+        col = col.push(
+            container(row![line, go].spacing(10).align_y(iced::Alignment::Center)).padding(10).width(Length::Fill).style(container::rounded_box),
+        );
+    }
+    col.into()
 }
 
 

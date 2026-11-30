@@ -1,0 +1,249 @@
+//! Live status and commands: `POST /v2/agent/heartbeat` every 30 s with what the engine knows now. The answer may
+//! say there is a newer policy, carry commands (each run once, by id, and reported to `/v2/agent/command-result`) and
+//! name an update.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const EVERY: Duration = Duration::from_secs(30);
+/// A server without this API answers 404: ask again much later.
+const NOT_THERE: Duration = Duration::from_secs(600);
+const SEEN_FILE: &str = "commands_seen.json";
+const SEEN_KEEP: usize = 200;
+
+/// The app using the microphone in the current call ("" when none), set by the engine's tick thread.
+static CALL_APP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn set_call_app(app: &str) {
+    if let Ok(mut a) = CALL_APP.lock() {
+        if *a != app {
+            *a = app.to_string();
+        }
+    }
+}
+
+pub fn call_app() -> String {
+    CALL_APP.lock().map(|a| a.clone()).unwrap_or_default()
+}
+
+/// What the engine reports in a heartbeat.
+#[derive(Debug, Clone, Default)]
+pub struct EngineState {
+    pub in_call: bool,
+    pub call_app: String,
+    pub nc: bool,
+    pub bvc: bool,
+    pub accent: bool,
+    pub accent_voice: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Command {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Reply {
+    #[serde(default)]
+    pub server_time: u64,
+    #[serde(default)]
+    pub policy_ver: u64,
+    #[serde(default)]
+    pub commands: Vec<Command>,
+    #[serde(default)]
+    pub update: Option<UpdateInfo>,
+}
+
+/// The heartbeat body. Pure.
+pub fn body(s: &EngineState, policy_ver: u64, outbox: usize, license_exp: u64) -> Value {
+    json!({
+        "state": if s.in_call { "in_call" } else { "ok" },
+        "in_call": s.in_call,
+        "call_app": s.call_app,
+        "features": {"nc": s.nc, "bvc": s.bvc, "accent": s.accent},
+        "accent_voice": s.accent_voice,
+        "policy_ver": policy_ver,
+        "outbox": outbox,
+        "app_version": crate::online_license::APP_VERSION,
+        "license_exp": license_exp,
+    })
+}
+
+/// The commands not run yet, in order, and the new list of ids seen (newest last, at most `SEEN_KEEP`). Pure.
+pub fn new_commands(cmds: &[Command], seen: &[String]) -> (Vec<Command>, Vec<String>) {
+    let mut seen = seen.to_vec();
+    let mut fresh = Vec::new();
+    for c in cmds {
+        if c.id.is_empty() || seen.contains(&c.id) {
+            continue;
+        }
+        seen.push(c.id.clone());
+        fresh.push(c.clone());
+    }
+    let over = seen.len().saturating_sub(SEEN_KEEP);
+    seen.drain(..over);
+    (fresh, seen)
+}
+
+fn load_seen() -> Vec<String> {
+    super::local_file(SEEN_FILE).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_seen(seen: &[String]) {
+    if let (Some(p), Ok(t)) = (super::local_file(SEEN_FILE), serde_json::to_vec(seen)) {
+        let _ = super::write_atomic(&p, &t);
+    }
+}
+
+/// When the current license ends (unix s): the license's own end, else the token's expiry. 0 = unknown.
+fn license_exp() -> u64 {
+    let settings = crate::settings::load();
+    let token = crate::license_gate::current_token(&settings, &crate::device_id::texts(), super::now_secs());
+    license::online::license_end(&token)
+        .or_else(|| license::token::signing_key(&token, &crate::license_key::PUBLIC_KEY).ok().map(|(_, p)| p.exp))
+        .unwrap_or(0)
+}
+
+/// Runs one command. Ok = what to report as `detail`.
+fn run(client: &super::client::Client, c: &Command) -> Result<String, String> {
+    let arg = |k: &str| c.args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    match c.kind.as_str() {
+        "message" => {
+            let text = arg("text");
+            if text.trim().is_empty() {
+                return Err("empty message".into());
+            }
+            crate::log_info!("[server] message from the admin received");
+            super::show_message(text.trim());
+            Ok(String::new())
+        }
+        "refresh_policy" => match super::policy::fetch(client) {
+            Ok(Some(v)) => Ok(format!("policy version {v}")),
+            Ok(None) => Err("the policy from the server could not be used".into()),
+            Err(e) => Err(e.to_string()),
+        },
+        "collect_logs" => super::logs::collect(client, &crate::setup::app_data_dir()).map(|_| String::new()),
+        "sign_out" => {
+            crate::log_info!("[server] signed out by the admin");
+            super::sign_out();
+            Ok(String::new())
+        }
+        "listen.start" => super::listen::start(&arg("session")).map(|_| String::new()),
+        "listen.stop" => {
+            super::listen::stop(&arg("session"));
+            Ok(String::new())
+        }
+        other => Err(format!("unknown command {other}")),
+    }
+}
+
+fn report(client: &super::client::Client, id: &str, result: &Result<String, String>) {
+    let (ok, detail) = match result {
+        Ok(d) => (true, d.clone()),
+        Err(e) => (false, e.clone()),
+    };
+    if let Err(e) = client.post::<Value>("/v2/agent/command-result", &json!({"id": id, "ok": ok, "detail": detail})) {
+        crate::log_info!("[server] command result not sent ({e})");
+    }
+}
+
+/// One heartbeat and what its answer asks for. Returns how long to wait before the next one.
+fn beat(client: &super::client::Client, state: &EngineState) -> Duration {
+    let policy_ver = super::policy::current().map_or(0, |p| p.ver);
+    let b = body(state, policy_ver, super::outbox::count(), license_exp());
+    let r: Reply = match client.post("/v2/agent/heartbeat", &b) {
+        Ok(r) => r,
+        Err(super::client::CallError::Http(404, _)) => return NOT_THERE,
+        Err(_) => return EVERY,
+    };
+    if r.policy_ver > policy_ver {
+        super::link::request_policy();
+    }
+    let (fresh, seen) = new_commands(&r.commands, &load_seen());
+    if !fresh.is_empty() {
+        // Remembered before running: a command that crashes the app is not run again at every start.
+        save_seen(&seen);
+    }
+    for c in &fresh {
+        let result = run(client, c);
+        if let Err(e) = &result {
+            crate::log_info!("[server] command {} failed: {e}", c.kind);
+        }
+        report(client, &c.id, &result);
+    }
+    if let Some(u) = r.update {
+        super::update::offer(client, u);
+    }
+    EVERY
+}
+
+/// The heartbeat thread (engine). `state` reads the engine's switches and call.
+pub fn spawn(state: Box<dyn Fn() -> EngineState + Send>) {
+    let _ = std::thread::Builder::new().name("clearspeak-heartbeat".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        loop {
+            // Only for a server known to speak this API (agent.json, or a policy came from it).
+            let client = if super::outbox::enabled() { super::client::Client::load() } else { None };
+            let wait = match client {
+                Some(client) => beat(&client, &state()),
+                None => EVERY,
+            };
+            std::thread::sleep(wait);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(id: &str) -> Command {
+        Command { id: id.into(), kind: "message".into(), args: json!({"text": "hi"}) }
+    }
+
+    #[test]
+    fn each_command_runs_once() {
+        let (fresh, seen) = new_commands(&[cmd("a"), cmd("b"), cmd("a")], &["b".to_string()]);
+        assert_eq!(fresh, vec![cmd("a")]);
+        assert_eq!(seen, vec!["b".to_string(), "a".to_string()]);
+        let (again, _) = new_commands(&[cmd("a")], &seen);
+        assert!(again.is_empty());
+        let many: Vec<String> = (0..300).map(|i| i.to_string()).collect();
+        let (_, kept) = new_commands(&[cmd("new")], &many);
+        assert_eq!(kept.len(), SEEN_KEEP);
+        assert_eq!(kept.last().map(String::as_str), Some("new"));
+    }
+
+    #[test]
+    fn heartbeat_body_and_reply() {
+        let s = EngineState { in_call: true, call_app: "Teams".into(), nc: true, bvc: false, accent: true, accent_voice: "male 2".into() };
+        let b = body(&s, 17, 3, 1_796_000_000);
+        assert_eq!(b["state"], "in_call");
+        assert_eq!(b["features"], json!({"nc": true, "bvc": false, "accent": true}));
+        assert_eq!(b["policy_ver"], 17);
+        assert_eq!(b["outbox"], 3);
+        let r: Reply = serde_json::from_str(
+            r#"{"server_time":1,"policy_ver":18,"commands":[{"id":"c1","type":"listen.start","args":{"session":"s1"}}],"update":null}"#,
+        )
+        .unwrap();
+        assert_eq!(r.policy_ver, 18);
+        assert_eq!(r.commands[0].kind, "listen.start");
+        assert!(r.update.is_none());
+        let r: Reply = serde_json::from_str(r#"{"update":{"version":"1.5.0","sha256":"ab","size":5,"notes":"n"}}"#).unwrap();
+        assert_eq!(r.update.unwrap().version, "1.5.0");
+    }
+}

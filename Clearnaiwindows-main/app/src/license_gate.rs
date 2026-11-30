@@ -3,6 +3,10 @@
 //!
 //! Licensed: the features in the token. Not signed in, a license that no longer works here, or a clock turned back:
 //! the three processing features are off and the microphone passes through untouched (calls keep working).
+//!
+//! An Admin Server's policy (`server_link::policy`) can narrow this further: a feature is allowed only when the token
+//! has it and the policy's mode is not `off`; mode `on` keeps it switched on. No policy = every licensed feature is the
+//! agent's choice, as before.
 
 use crate::settings::Settings;
 use license::Status;
@@ -17,6 +21,43 @@ pub struct Allowed {
 impl Allowed {
     pub const ALL: Allowed = Allowed { nc: true, bvc: true, accent: true };
     pub const NONE: Allowed = Allowed { nc: false, bvc: false, accent: false };
+}
+
+/// What the admin's policy says about one feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Mode {
+    /// The agent's own switch (also: no policy).
+    #[default]
+    Agent,
+    /// Switched on and locked.
+    On,
+    /// Hidden and off.
+    Off,
+}
+
+/// The policy's modes for the three licensed features. The default (all `Agent`) is today's behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Rules {
+    pub nc: Mode,
+    pub bvc: Mode,
+    pub accent: Mode,
+}
+
+impl Rules {
+    /// Allowed = in the license and not `off` in the policy.
+    pub fn narrow(&self, a: Allowed) -> Allowed {
+        Allowed { nc: a.nc && self.nc != Mode::Off, bvc: a.bvc && self.bvc != Mode::Off, accent: a.accent && self.accent != Mode::Off }
+    }
+
+    /// The features to keep switched on: licensed and `on` in the policy.
+    pub fn forced(&self, a: Allowed) -> Allowed {
+        Allowed { nc: a.nc && self.nc == Mode::On, bvc: a.bvc && self.bvc == Mode::On, accent: a.accent && self.accent == Mode::On }
+    }
+
+    /// Something is off by the admin's choice (for the window's "turned off by your admin" note).
+    pub fn any_off(&self) -> bool {
+        [self.nc, self.bvc, self.accent].contains(&Mode::Off)
+    }
 }
 
 pub fn allowed(status: &Status) -> Allowed {
@@ -36,9 +77,37 @@ pub fn status_for(settings: &Settings, devices: &[String], now: u64, registry_ma
     if let Some(s) = crate::dev_code::status(&token, now) {
         return s;
     }
-    // An activated PC: the token from its latest check-in, unless a newer license was pasted by hand.
-    let token = crate::online_license::best_token(&token, devices, now);
+    let token = current_token(settings, devices, now);
     license::status(&token, &crate::license_key::PUBLIC_KEY, devices, now)
+}
+
+/// The token the gate checks: on an activated PC the one from its latest check-in, unless a newer license was pasted
+/// by hand.
+pub fn current_token(settings: &Settings, devices: &[String], now: u64) -> String {
+    crate::online_license::best_token(&crate::dpapi::unprotect(&settings.license_key), devices, now)
+}
+
+/// Keeps on what the policy locks on (`forced`, already limited to licensed features). Only ever turns things on,
+/// and only what the engine can run (a BVC model that is not available stays off).
+pub fn force_on(h: &crate::shared::EngineHandles, forced: Allowed, s: &crate::settings::Settings) {
+    use tse_engine::BvcBackend;
+    if forced.nc && !h.mic_noise.is_on() {
+        h.mic_noise.set(true);
+    }
+    if forced.bvc && !h.mic_bvc.is_on() {
+        let ok = match BvcBackend::from_index(s.mic_bvc_backend) {
+            BvcBackend::Off => false,
+            BvcBackend::Hush => h.mic_bvc_available,
+            BvcBackend::DeepFilter => h.mic_deep_filter_available,
+            BvcBackend::HushBpoV1 => h.mic_bpo_v1_available,
+        };
+        if ok {
+            h.mic_bvc.set(true);
+        }
+    }
+    if forced.accent && h.accent.voice() == 0 {
+        h.accent.set_voice(s.accent_voice_index().max(1));
+    }
 }
 
 /// Who the stored license (`token`, already unprotected) was issued to, for naming their log folder. A dev code counts
@@ -125,6 +194,33 @@ mod tests {
         assert_eq!(allowed(&token_with(&["nc", "accent"])), Allowed { nc: true, bvc: false, accent: true });
         assert_eq!(allowed(&token_with(&[])), Allowed::NONE);
         assert_eq!(allowed(&token_with(&["nc", "bvc", "accent"])), Allowed::ALL);
+    }
+
+    #[test]
+    fn the_policy_narrows_what_the_license_allows_and_never_widens_it() {
+        let lic = Allowed { nc: true, bvc: false, accent: true };
+        assert_eq!(Rules::default().narrow(lic), lic, "no policy: as today");
+        assert_eq!(Rules::default().forced(lic), Allowed::NONE);
+        let r = Rules { nc: Mode::On, bvc: Mode::On, accent: Mode::Off };
+        assert_eq!(r.narrow(lic), Allowed { nc: true, bvc: false, accent: false }, "off hides; on cannot add an unlicensed feature");
+        assert_eq!(r.forced(lic), Allowed { nc: true, bvc: false, accent: false }, "only licensed features are kept on");
+        assert!(r.any_off() && !Rules::default().any_off());
+        assert_eq!(r.narrow(Allowed::NONE), Allowed::NONE);
+    }
+
+    #[test]
+    fn locked_on_features_are_switched_on() {
+        let s = crate::settings::Settings::default();
+        let h = crate::shared::EngineHandles::new_from_settings(
+            &s, true, None, true, None, true, None, vec![], true, None, true, None,
+        );
+        h.mic_noise.set(false);
+        h.accent.set_voice(0);
+        force_on(&h, Allowed { nc: true, bvc: false, accent: true }, &s);
+        assert!(h.mic_noise.is_on());
+        assert!(h.accent.voice() > 0);
+        force_on(&h, Allowed::NONE, &s);
+        assert!(h.mic_noise.is_on(), "force_on never switches anything off");
     }
 
     #[test]

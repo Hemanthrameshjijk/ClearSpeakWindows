@@ -181,6 +181,11 @@ struct ChainOnly {
 /// The payload of a genuine token: signature, certificate chain and the limits of the chain hold (expiry and device
 /// are not checked).
 fn signed_payload(token: &str, public_key: &[u8; 32]) -> Result<Payload, TokenError> {
+    signed_payload_and_key(token, public_key).map(|(p, _)| p)
+}
+
+/// [`signed_payload`] and the key that signed the token.
+fn signed_payload_and_key(token: &str, public_key: &[u8; 32]) -> Result<(Payload, [u8; 32]), TokenError> {
     let (body, sig) = split(token, PREFIX).ok_or(TokenError::Malformed)?;
     let chain = serde_json::from_slice::<ChainOnly>(&body).map_err(|_| TokenError::BadSignature)?.oc;
     let (signer, last, org) = resolve_chain(&chain, public_key)?;
@@ -200,7 +205,26 @@ fn signed_payload(token: &str, public_key: &[u8; 32]) -> Result<Payload, TokenEr
             return Err(TokenError::NotAllowed);
         }
     }
-    Ok(p)
+    Ok((p, signer))
+}
+
+/// The key that signed a genuine token (the last key of its `oc` chain, or `public_key` when there is no chain) and
+/// its payload. Expiry and device are not checked. Other documents from the same server (an Admin Server's policy) are
+/// checked against this key.
+pub fn signing_key(token: &str, public_key: &[u8; 32]) -> Result<([u8; 32], Payload), TokenError> {
+    signed_payload_and_key(token, public_key).map(|(p, k)| (k, p))
+}
+
+/// The body of `<prefix><base64url body>.<base64url signature>` when `key` signed exactly those body bytes.
+pub fn open_signed(text: &str, prefix: &str, key: &[u8; 32]) -> Option<Vec<u8>> {
+    let (body, sig) = split(text, prefix)?;
+    sig_ok(key, &body, &sig).then_some(body)
+}
+
+/// Dev/test tool: `<prefix><base64url body>.<base64url signature>` (the format of tokens, certificates and policies).
+pub fn sign_bytes(prefix: &str, body: &[u8], secret: &[u8; 32]) -> String {
+    let sig = SigningKey::from_bytes(secret).sign(body);
+    format!("{prefix}{}.{}", B64.encode(body), B64.encode(sig.to_bytes()))
 }
 
 /// Checks `token` against `public_key` for the PC whose component texts are `current`, at `now` (unix seconds).
@@ -263,6 +287,20 @@ mod tests {
         assert!(matches!(verify(&t, &pk, &me, 400_000), Err(TokenError::Expired(_))));
         assert_eq!(verify(&t, &pk, &me, 200_000 - 86_401), Err(TokenError::NotYetValid));
         assert!(verify(&t, &pk, &me, 200_000 - 86_000).is_ok(), "a clock one day behind is tolerated");
+    }
+
+    #[test]
+    fn signing_key_and_open_signed() {
+        let pk = public_key_of(&SECRET);
+        let t = sign(&payload(texts(&pc("g1")), 1, 2), &SECRET);
+        let (k, p) = signing_key(&t, &pk).unwrap();
+        assert_eq!(k, pk, "no chain: the root key signed it");
+        assert_eq!(p.org, "o");
+        assert!(signing_key(&sign(&payload(Vec::new(), 1, 2), &[9u8; 32]), &pk).is_err());
+        let doc = sign_bytes("CLNPOL1.", br#"{"v":1}"#, &SECRET);
+        assert_eq!(open_signed(&doc, "CLNPOL1.", &pk).as_deref(), Some(&br#"{"v":1}"#[..]));
+        assert_eq!(open_signed(&doc, "CLNPOL1.", &public_key_of(&[9u8; 32])), None, "another key");
+        assert_eq!(open_signed(&doc, "CLNAI1.", &pk), None, "another prefix");
     }
 
     #[test]

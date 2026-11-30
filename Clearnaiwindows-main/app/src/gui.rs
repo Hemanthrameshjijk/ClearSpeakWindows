@@ -133,6 +133,10 @@ struct MainState {
     /// already written to the log so each problem is logged once when it appears and once when it clears.
     alerts: Vec<crate::ui_logic::Alert>,
     logged_alerts: Vec<&'static str>,
+    /// Admin Server: the last message the agent dismissed, and the engine's sign-out count already acted on (`None`
+    /// until first seen).
+    admin_dismissed: u32,
+    server_sign_out_seen: Option<u32>,
     /// Opened from the tray as the quick panel: move it to the bottom-right of the screen on the first tick.
     place_panel: bool,
     /// A full window was just opened: shrink it to the screen if the default is too big.
@@ -227,6 +231,8 @@ impl MainState {
             cpu_percent: None,
             alerts: Vec::new(),
             logged_alerts: Vec::new(),
+            admin_dismissed: 0,
+            server_sign_out_seen: None,
             place_panel: false,
             fit_full: false,
             decorated: true,
@@ -336,6 +342,10 @@ pub enum Message {
     ApplyLicense,
     /// Forget the license on this PC and go back to the sign-in page (the Device Code stays the same).
     SignOut,
+    /// Hide the admin's messages shown so far (up to this number).
+    DismissAdminMessage(u32),
+    /// Start the update installer the engine downloaded and checked.
+    UpdateNow,
     /// Copy this PC's Device Code to the clipboard.
     CopyDeviceCode,
     /// Choose a `.lic` file; its text is read and applied like a pasted license.
@@ -997,8 +1007,30 @@ fn refresh_alerts(state: &mut MainState) {
 
 /// True when `message` would switch on something the license does not allow (nothing before sign-in, only the licensed
 /// features after). Such clicks are ignored; the switches are drawn off and greyed out anyway.
+/// What may run: the license's features, narrowed by the Admin Server's policy (no policy: the license alone).
+fn feature_allowed(state: &MainState) -> crate::license_gate::Allowed {
+    state.handles.server().rules.narrow(crate::license_gate::allowed(&state.license_status))
+}
+
+/// The features the admin's policy keeps on (licensed and locked on).
+fn feature_forced(state: &MainState) -> crate::license_gate::Allowed {
+    state.handles.server().rules.forced(crate::license_gate::allowed(&state.license_status))
+}
+
+/// True when `message` would switch off something the admin's policy keeps on. Such clicks are ignored.
+fn blocked_by_policy(state: &MainState, message: &Message) -> bool {
+    let f = feature_forced(state);
+    match message {
+        Message::ToggleMicNoise(false) => f.nc,
+        Message::ToggleMicBvc(false) => f.bvc,
+        Message::ToggleCancelNoise(false) => f.nc || f.bvc,
+        Message::ToggleAccent(false) => f.accent,
+        _ => false,
+    }
+}
+
 fn blocked_by_license(state: &MainState, message: &Message) -> bool {
-    let a = crate::license_gate::allowed(&state.license_status);
+    let a = feature_allowed(state);
     match message {
         Message::ToggleMicNoise(true) | Message::ToggleSpeakerNoise(true) => !a.nc,
         Message::ToggleMicBvc(true) => !a.bvc,
@@ -1013,6 +1045,10 @@ fn update_main(state: &mut MainState, message: Message) {
         state.license_note = Some("Sign in with a license that includes this feature to use it.".to_string());
         return;
     }
+    if blocked_by_policy(state, &message) {
+        state.license_note = Some("Your admin keeps this switched on.".to_string());
+        return;
+    }
     match message {
         Message::Tick => {
             poll_voice_test(&mut state.voice_test);
@@ -1024,13 +1060,29 @@ fn update_main(state: &mut MainState, message: Message) {
             // result (worked out before this PC's identity was read) switched the accent off at every start.
             state.license_status = if state.clock_wrong { license::Status::Ended } else { compute_license(&state.license_token) };
             refresh_alerts(state);
+            // The admin signed this PC out (engine command): do the same as the Sign out button.
+            let gen = state.handles.server().sign_out_gen;
+            match state.server_sign_out_seen {
+                Some(seen) if seen != gen => {
+                    state.server_sign_out_seen = Some(gen);
+                    update_main(state, Message::SignOut);
+                    state.license_note = Some("Your admin signed this PC out.".to_string());
+                }
+                None => state.server_sign_out_seen = Some(gen),
+                _ => {}
+            }
             // What the license does not allow is shown off (the engine switches it off too, see `license_gate`).
             // Only once this PC's identity has been read: until then every license looks invalid, and switching
             // the accent off (and saving that) in that first second turned it off at every start.
             // Only the live switch is turned off; the saved choice is kept, so the accent comes back by itself once
             // the license allows it again (saving "off" here left it off after every renewal or clock fix).
             if license_ready() {
-                let a = crate::license_gate::allowed(&state.license_status);
+                let a = feature_allowed(state);
+                // Locked on by the admin: shown on (the engine keeps it on).
+                if feature_forced(state).accent && !state.settings.accent_on {
+                    state.settings.accent_on = true;
+                    persist(&state.settings);
+                }
                 if !a.accent && state.handles.accent.voice() != 0 {
                     state.handles.accent.set_voice(0);
                 } else if a.accent && state.settings.accent_on && state.handles.accent.voice() == 0 {
@@ -1356,6 +1408,15 @@ fn update_main(state: &mut MainState, message: Message) {
                         crate::log_info!("[license] paste rejected: {e} ({} characters pasted)", key.len());
                         state.license_note = Some(e.to_string())
                     }
+                }
+            }
+        }
+        Message::DismissAdminMessage(n) => state.admin_dismissed = n,
+        Message::UpdateNow => {
+            if let Some(u) = state.handles.server().update {
+                crate::log_info!("[action] update now: ClearSpeak {}", u.version);
+                if let Err(e) = crate::server_link::update::launch(&u.path) {
+                    state.license_note = Some(format!("Could not start the update: {e}"));
                 }
             }
         }
@@ -1726,7 +1787,7 @@ fn update_main(state: &mut MainState, message: Message) {
                     BvcBackend::HushBpoV1 => state.handles.mic_bpo_v1_available,
                 };
                 // The license decides whether it runs; the choice itself is still remembered for when it allows it.
-                let licensed = crate::license_gate::allowed(&state.license_status).bvc;
+                let licensed = feature_allowed(state).bvc;
                 state.handles.bvc_backend.store(index);
                 state.handles.mic_bvc.set(wants_on && available && licensed);
                 state.settings.mic_bvc_backend = index;
@@ -1792,7 +1853,7 @@ fn update_main(state: &mut MainState, message: Message) {
                     tse_engine::SpeakerBvcBackend::Hush => state.handles.speaker_bvc_available,
                     tse_engine::SpeakerBvcBackend::DeepFilter => state.handles.speaker_deep_filter_available,
                 };
-                let licensed = crate::license_gate::allowed(&state.license_status).bvc;
+                let licensed = feature_allowed(state).bvc;
                 state.handles.speaker_bvc_backend.store(index);
                 state.handles.speaker_bvc.set(wants_on && available && licensed);
                 state.settings.speaker_bvc_backend = index;

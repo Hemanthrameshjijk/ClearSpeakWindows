@@ -5,6 +5,10 @@
 //! recording is off). A low-priority writer thread downsamples to 16 kHz, keeps the two sides in step, and writes the
 //! file. While armed (automatic call recording on) it always keeps the last [`PRE_ROLL_S`] seconds, so a call that is
 //! only recognised a few seconds in still starts with its first words.
+//!
+//! Live listen (an Admin Server's supervisor, `server_link::listen`) takes the same 16 kHz stereo pairs from the
+//! writer thread ([`CallRecorder::set_listening`], [`CallRecorder::take_listen`]): the audio threads still only copy
+//! into their lock-free rings, with one more atomic load when neither is on.
 
 use accent_onnx::causal_resampler::CausalDownsampler3x;
 use dsp_core::{Consumer, Producer, RingBuffer, FRAME_SAMPLES};
@@ -42,8 +46,14 @@ enum Cmd {
     Stop,
 }
 
+/// Most live-listen audio kept when nobody takes it (pairs; 5 s).
+const LISTEN_MAX: usize = RATE as usize * 5;
+
 struct Shared {
     armed: AtomicBool,
+    /// Live listen: the writer also keeps the pairs it lines up in `listen` (taken by the listen thread).
+    listening: AtomicBool,
+    listen: Mutex<VecDeque<[i16; 2]>>,
     /// Samples (48 kHz) each side lost before reaching the ring (the pipeline cut its backlog, or the ring was
     /// full): the writer puts the same length of silence in, so the two sides stay in step.
     gaps: [AtomicUsize; 2],
@@ -59,6 +69,8 @@ struct Shared {
 fn new_shared() -> Shared {
     Shared {
         armed: AtomicBool::new(false),
+        listening: AtomicBool::new(false),
+        listen: Mutex::new(VecDeque::new()),
         gaps: [AtomicUsize::new(0), AtomicUsize::new(0)],
         cmds: Mutex::new(Vec::new()),
         recording: Mutex::new(None),
@@ -78,7 +90,7 @@ pub struct RecorderTap {
 impl RecorderTap {
     /// Copies the frame (never changes it). Off = one atomic load.
     pub fn push(&mut self, frame: &[f32]) {
-        if !self.sh.armed.load(Relaxed) {
+        if !self.sh.armed.load(Relaxed) && !self.sh.listening.load(Relaxed) {
             return;
         }
         for (i, &s) in frame.iter().enumerate() {
@@ -92,7 +104,7 @@ impl RecorderTap {
 
     /// `n` samples (48 kHz) of this side were dropped before reaching the tap (the pipeline cut its backlog).
     pub fn gap(&self, n: usize) {
-        if n > 0 && self.sh.armed.load(Relaxed) {
+        if n > 0 && (self.sh.armed.load(Relaxed) || self.sh.listening.load(Relaxed)) {
             self.sh.gaps[self.side].fetch_add(n, Relaxed);
         }
     }
@@ -120,6 +132,21 @@ impl CallRecorder {
 
     pub fn armed(&self) -> bool {
         self.0.armed.load(Relaxed)
+    }
+
+    /// Live listen on or off. Off drops what was not taken yet.
+    pub fn set_listening(&self, on: bool) {
+        self.0.listening.store(on, Relaxed);
+        if !on {
+            if let Ok(mut l) = self.0.listen.lock() {
+                l.clear();
+            }
+        }
+    }
+
+    /// The call audio lined up since the last call, as interleaved 16 kHz pairs (left agent, right caller).
+    pub fn take_listen(&self) -> Vec<i16> {
+        self.0.listen.lock().map(|mut l| l.drain(..).flatten().collect()).unwrap_or_default()
     }
 
     /// Starts a new file at `path` (stopping any current one), beginning with the last `pre_roll_secs` seconds (at
@@ -213,7 +240,8 @@ fn writer(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2]) {
             }
         }
         *sh.recording.lock().unwrap() = core.file.as_ref().map(WavWriter::seconds);
-        if !sh.armed.load(Relaxed) {
+        let listening = sh.listening.load(Relaxed);
+        if !sh.armed.load(Relaxed) && !listening {
             for c in cons.iter_mut() {
                 while c.pop().is_ok() {}
             }
@@ -239,7 +267,15 @@ fn writer(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2]) {
                 core.feed(k, &x16, now);
             }
         }
-        if let Err(e) = core.drain(now) {
+        let pairs = core.pairs(now);
+        if listening {
+            if let Ok(mut l) = sh.listen.lock() {
+                l.extend(pairs.iter().copied());
+                let over = l.len().saturating_sub(LISTEN_MAX);
+                l.drain(..over);
+            }
+        }
+        if let Err(e) = core.write_pairs(pairs) {
             crate::log_info!("[call] writing the recording failed, it stops here: {e}");
             core.file = None;
         }
@@ -369,8 +405,14 @@ impl Core {
         out
     }
 
+    #[cfg(test)]
     fn drain(&mut self, now: u64) -> std::io::Result<()> {
         let pairs = self.pairs(now);
+        self.write_pairs(pairs)
+    }
+
+    /// Writes lined-up pairs to the file (or the pre-roll when not recording).
+    fn write_pairs(&mut self, pairs: Vec<[i16; 2]>) -> std::io::Result<()> {
         match self.file.as_mut() {
             Some(w) if !self.paused => {
                 let flat: Vec<i16> = pairs.iter().flatten().copied().collect();

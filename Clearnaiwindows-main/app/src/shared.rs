@@ -590,6 +590,8 @@ pub struct RemoteLive {
     pub recording: std::sync::Mutex<Option<crate::ipc::RecordingWire>>,
     /// How the engine is finding calls right now, in one line.
     pub record_signal: std::sync::Mutex<String>,
+    /// The Admin Server's say, as the engine last reported it.
+    pub server: std::sync::Mutex<crate::ipc::ServerWire>,
 }
 
 impl RemoteLive {
@@ -602,6 +604,7 @@ impl RemoteLive {
             shutdown: std::sync::atomic::AtomicBool::new(false),
             recording: Default::default(),
             record_signal: Default::default(),
+            server: Default::default(),
         }
     }
 }
@@ -610,6 +613,11 @@ impl EngineHandles {
     /// The call being recorded now, as the window knows it.
     pub fn recording(&self) -> Option<crate::ipc::RecordingWire> {
         self.remote.as_ref().and_then(|r| r.recording.lock().unwrap().clone())
+    }
+
+    /// The Admin Server's say (policy, messages, listen, update); defaults without an engine or a server.
+    pub fn server(&self) -> crate::ipc::ServerWire {
+        self.remote.as_ref().map(|r| r.server.lock().unwrap().clone()).unwrap_or_default()
     }
 
     /// How the engine is finding calls right now (empty until it has said).

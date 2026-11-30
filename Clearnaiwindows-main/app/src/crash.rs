@@ -9,12 +9,27 @@ use std::sync::OnceLock;
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 
+/// The cause of the last crash is also kept here, next to the log, so the next start can report it to an Admin
+/// Server (`take_last_crash`). Written only on a crash; nothing reads it without a server.
+const LAST_CRASH: &str = "last_crash.txt";
+
 fn write_now(line: &str) {
     let Some(path) = PATH.get() else { return };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{}.{:03}] [ERROR] [clearspeakrt] {line}", now.as_secs(), now.subsec_millis());
     }
+    if crate::server_link::has_server() {
+        let _ = std::fs::write(path.with_file_name(LAST_CRASH), line);
+    }
+}
+
+/// The cause of the crash before this start, once (the file is removed). `dir` is the log's folder.
+pub fn take_last_crash(dir: &std::path::Path) -> Option<String> {
+    let p = dir.join(LAST_CRASH);
+    let text = std::fs::read_to_string(&p).ok()?;
+    let _ = std::fs::remove_file(&p);
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 /// Call once after the logger is set up; `file_name` is the log this process writes.

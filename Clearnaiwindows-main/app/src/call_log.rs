@@ -57,6 +57,33 @@ struct Call {
     used_on: Vec<u32>,
     /// The mic has been free for [`END_AFTER_SECS`] or more.
     held: bool,
+    /// When the call started (unix ms) and every switch changed during it, for [`CallSummary`].
+    start_ms: u64,
+    switches: Vec<Switch>,
+}
+
+/// One change of a switch or setting during a call.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Switch {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    /// Seconds into the call.
+    pub at_s: u32,
+}
+
+/// A finished call, for the Admin Server's `call.summary` event (`server_link`). No names or numbers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallSummary {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_s: u32,
+    pub apps: Vec<String>,
+    /// Each on/off feature and the percent of the call it was on.
+    pub features_pct: Vec<(String, u32)>,
+    pub switches: Vec<Switch>,
+    /// The last value of each other setting ("accent voice", "microphone", ...).
+    pub values: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -65,6 +92,11 @@ pub struct CallTracker {
     busy: u32,
     free: u32,
     events: Vec<CallEvent>,
+    summaries: Vec<CallSummary>,
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// "on: a, b | off: c | accent: American male 2, mic boost dB: 12".
@@ -93,6 +125,11 @@ impl CallTracker {
         std::mem::take(&mut self.events)
     }
 
+    /// The calls that ended since the last call.
+    pub fn take_summaries(&mut self) -> Vec<CallSummary> {
+        std::mem::take(&mut self.summaries)
+    }
+
     /// Call once a second with the apps using a microphone now, the features as they are now and a few figures that
     /// are only printed at the start and the end (exposure, loud sounds blocked). Returns the lines to log.
     pub fn tick(&mut self, apps: &[String], features: Vec<Feature>, stats: &str) -> Vec<String> {
@@ -110,8 +147,18 @@ impl CallTracker {
                     }
                     // The mic was already in use for the START_AFTER_SECS before this line.
                     let on_secs: Vec<u32> = features.iter().map(|f| f.on.unwrap_or(false) as u32 * self.busy).collect();
-                    let call =
-                        Call { apps: apps.to_vec(), secs: self.busy, last: features, used_secs: self.busy, used_on: on_secs.clone(), on_secs, held: false };
+                    let start_ms = unix_ms().saturating_sub(self.busy as u64 * 1000);
+                    let call = Call {
+                        apps: apps.to_vec(),
+                        secs: self.busy,
+                        last: features,
+                        used_secs: self.busy,
+                        used_on: on_secs.clone(),
+                        on_secs,
+                        held: false,
+                        start_ms,
+                        switches: Vec::new(),
+                    };
                     self.call = Some(call);
                     self.events.push(CallEvent::Started { apps: apps.to_vec() });
                 }
@@ -144,6 +191,7 @@ impl CallTracker {
                                 f.value,
                                 duration(call.secs)
                             ));
+                            call.switches.push(Switch { name: f.name.clone(), from: call.last[i].value.clone(), to: f.value.clone(), at_s: call.secs });
                             call.last[i] = f.clone();
                         }
                         Some(_) => {}
@@ -183,18 +231,29 @@ impl CallTracker {
         let secs = call.used_secs.max(1);
         self.events.push(CallEvent::Ended { secs });
         let (mut whole, mut part, mut never) = (Vec::new(), Vec::new(), Vec::new());
+        let mut features_pct = Vec::new();
         for (i, l) in call.last.iter().enumerate() {
             if l.on.is_none() {
                 continue;
             }
             let on = call.used_on.get(i).copied().unwrap_or(0);
             let pct = (on.min(secs) as f64 * 100.0 / secs as f64).round() as u32;
+            features_pct.push((l.name.clone(), pct));
             match pct {
                 100.. => whole.push(l.name.clone()),
                 0 => never.push(l.name.clone()),
                 p => part.push(format!("{} {p}%", l.name)),
             }
         }
+        self.summaries.push(CallSummary {
+            start_ms: call.start_ms,
+            end_ms: call.start_ms + secs as u64 * 1000,
+            duration_s: secs,
+            apps: call.apps.clone(),
+            features_pct,
+            switches: call.switches.clone(),
+            values: call.last.iter().filter(|l| l.on.is_none()).map(|l| (l.name.clone(), l.value.clone())).collect(),
+        });
         let list = |v: Vec<String>| if v.is_empty() { "none".to_string() } else { v.join(", ") };
         let mut out = vec![
             format!("[call] ended in {} after {}", call.apps.join(" + "), duration(secs)),

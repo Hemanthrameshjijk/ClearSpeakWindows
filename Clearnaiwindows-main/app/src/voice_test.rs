@@ -320,6 +320,8 @@ pub fn run_helper() {
                 crate::log_info!("[pre-shift] {}: {} -> {}", c.label, c.value, c.verdict.word());
             }
             crate::log_info!("[pre-shift] {} on '{}'", crate::preshift::overall_line(results.verdict), capture_info.device);
+            // For the Admin Server (left for the engine to send; nothing without a server).
+            crate::server_link::outbox::drop_event("preshift", crate::server_link::events::preshift(&checks, results.verdict));
             results.checks = checks;
             append_history(&results, &capture_info.device, who);
             write_json(&results_path(helper_mode()), &results);

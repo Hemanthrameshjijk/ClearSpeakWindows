@@ -196,6 +196,9 @@ struct AutoRecord {
     /// The call app whose own sound is captured as the caller (no cable or driver), and when it was last seen on the
     /// microphone.
     caller_app: Option<(u32, std::time::Instant)>,
+    /// The call being recorded: its files (without extension) and start (unix ms), queued for an Admin Server when it
+    /// ends (`server_link::recordings`; nothing without a server).
+    recorded: Option<(std::path::PathBuf, u64)>,
 }
 
 /// The call app let go of the microphone (hold, or the call ended): keep capturing its sound this long, so a hold
@@ -320,6 +323,9 @@ impl AutoRecord {
                 let dir = setup::app_data_dir().join("transcripts");
                 let stem = dir.join(crate::call_session::file_stem(&self.stamp, &app, number.as_deref()));
                 h.recorder.start(asr_onnx::pipeline::stem_with(&stem, "wav"), pre_roll_secs);
+                let start_ms = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
+                    .saturating_sub(pre_roll_secs as u64 * 1000);
+                self.recorded = Some((stem.clone(), start_ms));
                 let mut header = format!("Call {}  App: {app}", self.stamp);
                 if let Some(n) = &number {
                     header.push_str(&format!("  Caller: {n}"));
@@ -360,6 +366,9 @@ impl AutoRecord {
                 h.recorder.stop();
                 h.transcript.end_call();
                 crate::log_info!("[call] recording stopped: {}", self.stamp);
+                if let Some((stem, start_ms)) = self.recorded.take() {
+                    crate::server_link::recordings::queue_call(&stem, start_ms);
+                }
                 if self.transcript_auto {
                     self.transcript_off_from = Some(std::time::Instant::now());
                 }
@@ -524,6 +533,7 @@ impl Host {
                 r
             }),
             record_signal: self.record_signal.lock().unwrap().clone(),
+            server: crate::server_link::live(),
         }
     }
 
@@ -608,6 +618,7 @@ impl Host {
     /// Tells every window to close, then ends the process at once (see `sysutil::terminate_process`).
     fn quit(&self) -> ! {
         crate::log_info!("[clearspeakrt] engine quitting");
+        crate::server_link::outbox::add("error", crate::server_link::events::error("engine.stop", "ClearSpeak was closed"));
         // A call being recorded: finish its file so it plays to the end.
         self.handles.recorder.stop_and_wait(Duration::from_secs(2));
         for w in self.writers.lock().unwrap().iter() {
@@ -829,6 +840,12 @@ impl ExposureTick {
         let last_heard = ex.last_heard.load(Ordering::Relaxed);
         if last_heard > 0 && store::is_new_shift(last_heard, now) {
             crate::log_info!("[exposure] {} h with no call audio: starting a new shift", store::BREAK_RESET_SECS / 3600);
+            // The shift that just ended, for the Admin Server (nothing without one).
+            let t = *ex.totals.lock().unwrap();
+            crate::server_link::outbox::add(
+                "exposure",
+                crate::server_link::events::exposure(ex.dose_pct.load(), t.listen_secs, ex.shocks.load(Ordering::Relaxed)),
+            );
             *ex.replace.lock().unwrap() = Some(dsp_core::ExposureTotals::default());
             ex.shocks.store(0, Ordering::Relaxed);
             ex.last_heard.store(0, Ordering::Relaxed);
@@ -975,6 +992,35 @@ pub fn run_engine() {
         crate::device_id::start_reading();
         // Activated PCs check in with the license server (fresh token, revocation, admin's message).
         crate::online_license::spawn_checkin_thread();
+        // An Admin Server (agent.json or a saved address): enrolment, policy, events... Nothing without one.
+        {
+            let host = host.clone();
+            crate::server_link::listen::set_tap(host.handles.recorder.clone());
+            let h2 = host.clone();
+            crate::server_link::set_sign_out(Box::new(move || {
+                // As the window's Sign out: the license and the person's name go (the Device Code stays).
+                let mut s = h2.settings.lock().unwrap_or_else(|p| p.into_inner());
+                s.license_key.clear();
+                s.user_name.clear();
+                s.user_email.clear();
+                if let Err(e) = settings::save(&s) {
+                    crate::log_error!("[server] could not save the signed-out settings: {e:#}");
+                }
+            }));
+            crate::server_link::link::spawn(Box::new(move || {
+                let h = &host.handles;
+                let voice = h.accent.voice();
+                crate::server_link::heartbeat::EngineState {
+                    in_call: crate::server_link::listen::in_call(),
+                    call_app: crate::server_link::heartbeat::call_app(),
+                    nc: h.mic_noise.is_on(),
+                    bvc: h.mic_bvc.is_on(),
+                    accent: voice > 0,
+                    accent_voice: if voice == 0 { String::new() } else { accent_onnx::VOICE_NAMES.get(voice as usize - 1).copied().unwrap_or("").to_string() },
+                }
+            }));
+        }
+        crate::server_link::link::engine_started(&setup::app_data_dir(), &host.devices);
         let _ = thread::Builder::new().name("clearspeak-license-gate".into()).spawn(move || {
             let mut last_logged = String::new();
             // What the license allowed at the previous check; a feature allowed again is restored from the settings.
@@ -998,11 +1044,15 @@ pub fn run_engine() {
                     crate::log_info!("[license] {line}");
                     last_logged = line;
                 }
-                let allowed = crate::license_gate::allowed(&status);
+                let licensed = crate::license_gate::allowed(&status);
+                // The Admin Server's policy (if any) narrows what the license allows and may lock features on.
+                let rules = crate::server_link::rules_now();
+                let allowed = rules.narrow(licensed);
                 crate::license_gate::enforce(&host.handles, allowed);
                 if let Some(prev) = before {
                     crate::license_gate::restore(&host.handles, prev, allowed, &settings);
                 }
+                crate::license_gate::force_on(&host.handles, rules.forced(licensed), &settings);
                 before = Some(allowed);
             }
         });
@@ -1023,6 +1073,7 @@ pub fn run_engine() {
             let mut auto_record = AutoRecord::default();
             let mut watch = crate::diag::StateWatch::default();
             let (mut cpu_sum, mut cpu_max, mut cpu_n) = (0.0f32, 0.0f32, 0u32);
+            let (mut perf_sum, mut perf_n) = (0.0f32, 0u32);
             loop {
                 thread::sleep(Duration::from_millis(100));
                 for action in crate::tray::take_actions() {
@@ -1033,6 +1084,10 @@ pub fn run_engine() {
                         crate::tray::TrayAction::Quit => {
                             for line in calls.end(&call_stats(&host.handles)) {
                                 crate::log_info!("{line}");
+                            }
+                            for s in calls.take_summaries() {
+                                let id = crate::server_link::outbox::uuid();
+                                crate::server_link::outbox::add("call.summary", crate::server_link::events::call_summary(&s, &id));
                             }
                             host.quit()
                         }
@@ -1053,6 +1108,13 @@ pub fn run_engine() {
                     for line in calls.tick(&apps, call_features(&host.handles), &call_stats(&host.handles)) {
                         crate::log_info!("{line}");
                     }
+                    for s in calls.take_summaries() {
+                        let id = crate::server_link::outbox::uuid();
+                        crate::server_link::outbox::add("call.summary", crate::server_link::events::call_summary(&s, &id));
+                    }
+                    // For the Admin Server's heartbeat and live listen (cheap stores; nothing reads them without one).
+                    crate::server_link::listen::set_in_call(calls.in_call());
+                    crate::server_link::heartbeat::set_call_app(if calls.in_call() { apps.first().map_or("", |a| a.as_str()) } else { "" });
                     auto_record.second(&host, &mut calls, &apps);
                 }
                 if ticks % 10 == 0 {
@@ -1061,7 +1123,24 @@ pub fn run_engine() {
                         cpu_sum += p;
                         cpu_max = cpu_max.max(p);
                         cpu_n += 1;
+                        perf_sum += p;
+                        perf_n += 1;
                     }
+                }
+                // Every 5 minutes: the engine's average CPU and CPU-saving step, for the Admin Server.
+                if ticks % 3000 == 0 && perf_n > 0 {
+                    let step = host.handles.perf_step.load();
+                    crate::server_link::outbox::add("perf", crate::server_link::events::perf(perf_sum / perf_n as f32, None, step));
+                    (perf_sum, perf_n) = (0.0, 0);
+                }
+                // Every hour: the listening exposure so far this shift.
+                if ticks % 36_000 == 0 {
+                    let ex = &host.handles.exposure;
+                    let t = *ex.totals.lock().unwrap();
+                    crate::server_link::outbox::add(
+                        "exposure",
+                        crate::server_link::events::exposure(ex.dose_pct.load(), t.listen_secs, ex.shocks.load(Ordering::Relaxed)),
+                    );
                 }
                 if ticks % 600 == 0 && cpu_n > 0 {
                     // The whole PC too, and the power state: an accent that slows down while the engine itself is

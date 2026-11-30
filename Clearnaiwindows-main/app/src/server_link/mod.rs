@@ -6,14 +6,85 @@
 //!
 //! * [`agent`]: `agent.json`, written by the installer (the app only reads it).
 //! * [`sign`] and [`client`]: the signed requests every v2 call except enrolment uses.
+//! * [`enrol`]: a PC set up with an enrolment token gets its license by itself.
+//! * [`policy`]: the admin's signed policy (features off / locked on, upload settings), enforced in `license_gate`.
+//! * [`outbox`] and [`events`]: events stored locally and uploaded in batches.
+//! * [`logs`]: yesterday's log once a day (instead of the log shares when the policy says so).
+//! * [`heartbeat`]: live status every 30 s and the admin's commands.
+//! * [`recordings`] and [`transcripts`]: a call's WAV and masked transcript after the call.
+//! * [`listen`]: live listen for a supervisor.
+//! * [`update`]: a newer release, downloaded and checked, offered with "Update now".
+//! * [`link`]: starts it all in the engine.
 //!
 //! Network work runs on its own threads in the engine process; audio threads never wait on it.
 
 pub mod agent;
 pub mod client;
+pub mod enrol;
+pub mod events;
+pub mod heartbeat;
+pub mod link;
+pub mod listen;
+pub mod logs;
+pub mod outbox;
+pub mod policy;
+pub mod recordings;
 pub mod sign;
+pub mod transcripts;
+pub mod update;
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// What the window shows about the Admin Server, sent with every status (`ipc::Status::server`).
+static LIVE: Mutex<Option<crate::ipc::ServerWire>> = Mutex::new(None);
+
+/// The engine's current [`crate::ipc::ServerWire`] (all defaults without a server).
+pub fn live() -> crate::ipc::ServerWire {
+    LIVE.lock().map(|l| l.clone().unwrap_or_default()).unwrap_or_default()
+}
+
+pub(crate) fn update_live(f: impl FnOnce(&mut crate::ipc::ServerWire)) {
+    if let Ok(mut l) = LIVE.lock() {
+        f(l.get_or_insert_with(Default::default));
+    }
+}
+
+/// Shows a message from the admin in the window (the last few are kept; each has a number so it shows once).
+pub fn show_message(text: &str) {
+    update_live(|l| {
+        let n = l.messages.last().map_or(1, |(n, _)| n + 1);
+        l.messages.push((n, text.to_string()));
+        let over = l.messages.len().saturating_sub(5);
+        l.messages.drain(..over);
+    });
+}
+
+/// What the engine does for a `sign_out` command (set once by the engine, see [`set_sign_out`]).
+static SIGN_OUT: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+pub fn set_sign_out(f: Box<dyn Fn() + Send + Sync>) {
+    let _ = SIGN_OUT.set(f);
+}
+
+/// Forgets this PC's license as the window's Sign out does, and tells an open window to sign out too.
+pub fn sign_out() {
+    crate::online_license::forget();
+    if let Some(f) = SIGN_OUT.get() {
+        f();
+    }
+    update_live(|l| l.sign_out_gen += 1);
+}
+
+/// The policy's feature modes now (all "agent's choice" without a server or a valid policy). Called by the engine's
+/// license gate every few seconds; also tells the window.
+pub fn rules_now() -> crate::license_gate::Rules {
+    let rules = if has_server() { policy::current().map(|p| p.rules()).unwrap_or_default() } else { Default::default() };
+    if live().rules != rules {
+        update_live(|l| l.rules = rules);
+    }
+    rules
+}
 
 /// `%LOCALAPPDATA%\ClearSpeak\<name>`: where the link keeps its own files (never in settings.json, which the window
 /// may overwrite at any moment).

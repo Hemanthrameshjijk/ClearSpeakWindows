@@ -172,6 +172,32 @@ pub struct Status {
     /// How calls are being found right now, in one line (Call recording tab).
     #[serde(default)]
     pub record_signal: String,
+    /// The Admin Server's say (policy, messages, live listen, update). All defaults without a server.
+    #[serde(default)]
+    pub server: ServerWire,
+}
+
+/// What the window shows about the Admin Server (`server_link`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ServerWire {
+    /// The policy's feature modes (all "agent's choice" without a policy).
+    pub rules: crate::license_gate::Rules,
+    /// Messages from the admin (`message` commands), oldest first; each has a number so the window shows it once.
+    pub messages: Vec<(u32, String)>,
+    /// A supervisor is listening to the call and the policy says to show it.
+    pub listening: bool,
+    /// An update was downloaded and checked: its version, notes and installer file.
+    pub update: Option<UpdateWire>,
+    /// Goes up each time the admin signs this PC out (`sign_out` command): the window does its Sign out too.
+    pub sign_out_gen: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct UpdateWire {
+    pub version: String,
+    pub notes: String,
+    pub path: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
