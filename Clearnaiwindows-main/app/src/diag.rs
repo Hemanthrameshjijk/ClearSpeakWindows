@@ -364,6 +364,7 @@ mod tests {
             feat: vec!["nc".into(), "bvc".into()],
             iat: 0,
             exp: 10 * 86_400,
+            oc: vec![],
         };
         let line = license_line(&license::Status::Licensed(p), 86_400);
         assert_eq!(line, "licensed (license L42, features nc,bvc, 9 day(s) left)");

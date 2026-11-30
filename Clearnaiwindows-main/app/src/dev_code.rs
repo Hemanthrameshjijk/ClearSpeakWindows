@@ -49,6 +49,7 @@ fn status_in(enabled: bool, token: &str, now: u64) -> Option<license::Status> {
         feat: vec!["nc".into(), "bvc".into(), "accent".into()],
         iat: start,
         exp,
+        oc: Vec::new(),
     }))
 }
 

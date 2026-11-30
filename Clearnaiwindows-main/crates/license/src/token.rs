@@ -32,6 +32,10 @@ pub struct Payload {
     pub feat: Vec<String>,
     pub iat: u64,
     pub exp: u64,
+    /// Licence chain: certificates from the built-in root key down to the key that signed this token (an Admin
+    /// Server or ClearSpeak Cloud's online key). Empty when the root key signed it directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oc: Vec<String>,
 }
 
 impl Payload {
@@ -49,6 +53,10 @@ pub enum TokenError {
     /// Valid token whose time ran out (carried so the screen can still say who it was for).
     Expired(Box<Payload>),
     WrongDevice,
+    /// A certificate in the chain is not genuine, is the wrong kind, or the token was made outside its dates.
+    BadCertificate,
+    /// The token asks for more than its Admin Server's certificate allows (another organisation, a feature or a length).
+    NotAllowed,
 }
 
 impl TokenError {
@@ -61,6 +69,8 @@ impl TokenError {
             TokenError::NotYetValid => "not yet valid",
             TokenError::Expired(_) => "expired",
             TokenError::WrongDevice => "wrong device",
+            TokenError::BadCertificate => "bad certificate",
+            TokenError::NotAllowed => "not allowed by certificate",
         }
     }
 }
@@ -74,6 +84,8 @@ impl std::fmt::Display for TokenError {
             TokenError::NotYetValid => write!(f, "This license is not valid yet. Check that this PC's date and time are right."),
             TokenError::Expired(p) => write!(f, "This license expired (it was issued to {}). Ask your admin for a new one.", p.name),
             TokenError::WrongDevice => write!(f, "This license is for a different computer. Ask your admin for one for this PC."),
+            TokenError::BadCertificate => write!(f, "This license comes from a server ClearSpeak has not approved. Ask your admin."),
+            TokenError::NotAllowed => write!(f, "This license asks for more than your organisation's plan allows. Ask your admin."),
         }
     }
 }
@@ -86,20 +98,109 @@ pub fn signed_name(token: &str, public_key: &[u8; 32]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// The payload of a token whose signature holds (nothing else checked).
-fn signed_payload(token: &str, public_key: &[u8; 32]) -> Result<Payload, TokenError> {
-    let t = token.trim();
-    let rest = t.strip_prefix(PREFIX).ok_or(TokenError::Malformed)?;
-    let (body_b64, sig_b64) = rest.split_once('.').ok_or(TokenError::Malformed)?;
+pub const CERT_PREFIX: &str = "CLNCRT1.";
+const MAX_CHAIN: usize = 2;
+
+/// A certificate in the licence chain: `CLNCRT1.<base64url payload>.<base64url signature>`. The root key signs "cloud"
+/// certificates (ClearSpeak Cloud's online key) and "org" certificates (one customer's Admin Server); a cloud key may
+/// sign org certificates. Twin of `licsrv/tokens.py` (`Cert`, `resolve_chain`).
+#[derive(Debug, Clone, Deserialize)]
+struct Cert {
+    v: u32,
+    kind: String,
+    key: String,
+    iat: u64,
+    exp: u64,
+    #[serde(default)]
+    org: String,
+    #[serde(default)]
+    feat: Vec<String>,
+    #[serde(default)]
+    tdays: u64,
+}
+
+/// Splits `PREFIX<body>.<sig>` into the body bytes and the signature.
+fn split(text: &str, prefix: &str) -> Option<(Vec<u8>, [u8; 64])> {
+    let rest = text.trim().strip_prefix(prefix)?;
+    let (body_b64, sig_b64) = rest.split_once('.')?;
     if sig_b64.contains('.') {
-        return Err(TokenError::Malformed);
+        return None;
     }
-    let body = B64.decode(body_b64).map_err(|_| TokenError::Malformed)?;
-    let sig: [u8; 64] = B64.decode(sig_b64).map_err(|_| TokenError::Malformed)?.try_into().map_err(|_| TokenError::Malformed)?;
-    let vk = VerifyingKey::from_bytes(public_key).map_err(|_| TokenError::BadSignature)?;
-    vk.verify(&body, &Signature::from_bytes(&sig)).map_err(|_| TokenError::BadSignature)?;
-    // Only after the signature holds do we trust the bytes enough to parse them.
-    serde_json::from_slice(&body).map_err(|_| TokenError::Malformed)
+    let body = B64.decode(body_b64).ok()?;
+    let sig: [u8; 64] = B64.decode(sig_b64).ok()?.try_into().ok()?;
+    Some((body, sig))
+}
+
+fn sig_ok(key: &[u8; 32], body: &[u8], sig: &[u8; 64]) -> bool {
+    VerifyingKey::from_bytes(key).map(|vk| vk.verify(body, &Signature::from_bytes(sig)).is_ok()).unwrap_or(false)
+}
+
+fn parse_cert(text: &str, issuer: &[u8; 32]) -> Result<(Cert, [u8; 32]), TokenError> {
+    let (body, sig) = split(text, CERT_PREFIX).ok_or(TokenError::BadCertificate)?;
+    if !sig_ok(issuer, &body, &sig) {
+        return Err(TokenError::BadCertificate);
+    }
+    let c: Cert = serde_json::from_slice(&body).map_err(|_| TokenError::BadCertificate)?;
+    let key: [u8; 32] = B64.decode(&c.key).ok().and_then(|k| k.try_into().ok()).ok_or(TokenError::BadCertificate)?;
+    let kind_ok = c.kind == "cloud" || (c.kind == "org" && !c.org.is_empty() && c.tdays > 0);
+    if c.v != 1 || !kind_ok {
+        return Err(TokenError::BadCertificate);
+    }
+    Ok((c, key))
+}
+
+/// Walks the chain from the root key: (key that must have signed the token, last certificate, org certificate).
+fn resolve_chain(chain: &[String], root: &[u8; 32]) -> Result<([u8; 32], Option<Cert>, Option<Cert>), TokenError> {
+    if chain.len() > MAX_CHAIN {
+        return Err(TokenError::BadCertificate);
+    }
+    let (mut issuer, mut parent, mut org): ([u8; 32], Option<Cert>, Option<Cert>) = (*root, None, None);
+    for text in chain {
+        let (c, key) = parse_cert(text, &issuer)?;
+        if let Some(p) = &parent {
+            if p.kind != "cloud" || c.kind != "org" || c.iat + SKEW_SECS < p.iat || c.iat > p.exp {
+                return Err(TokenError::BadCertificate);
+            }
+        }
+        if c.kind == "org" {
+            org = Some(c.clone());
+        }
+        issuer = key;
+        parent = Some(c);
+    }
+    Ok((issuer, parent, org))
+}
+
+/// Only the chain, read before the signature is checked (it says which key must have signed).
+#[derive(Deserialize)]
+struct ChainOnly {
+    #[serde(default)]
+    oc: Vec<String>,
+}
+
+/// The payload of a genuine token: signature, certificate chain and the limits of the chain hold (expiry and device
+/// are not checked).
+fn signed_payload(token: &str, public_key: &[u8; 32]) -> Result<Payload, TokenError> {
+    let (body, sig) = split(token, PREFIX).ok_or(TokenError::Malformed)?;
+    let chain = serde_json::from_slice::<ChainOnly>(&body).map_err(|_| TokenError::BadSignature)?.oc;
+    let (signer, last, org) = resolve_chain(&chain, public_key)?;
+    if !sig_ok(&signer, &body, &sig) {
+        return Err(TokenError::BadSignature);
+    }
+    // Only after the signature holds do we trust the rest of the bytes.
+    let p: Payload = serde_json::from_slice(&body).map_err(|_| TokenError::Malformed)?;
+    if let Some(c) = &last {
+        if p.iat + SKEW_SECS < c.iat || p.iat > c.exp {
+            return Err(TokenError::BadCertificate);
+        }
+    }
+    if let Some(c) = &org {
+        let feats_ok = p.feat.iter().all(|f| c.feat.contains(f));
+        if p.org != c.org || !feats_ok || p.exp.saturating_sub(p.iat) > c.tdays * 86_400 {
+            return Err(TokenError::NotAllowed);
+        }
+    }
+    Ok(p)
 }
 
 /// Checks `token` against `public_key` for the PC whose component texts are `current`, at `now` (unix seconds).
@@ -148,7 +249,7 @@ mod tests {
     }
 
     fn payload(dev: Vec<String>, iat: u64, exp: u64) -> Payload {
-        Payload { v: 1, lid: "l".into(), org: "o".into(), uid: "u".into(), email: String::new(), orgname: String::new(), name: "Asha".into(), dev, min: 2, feat: vec!["accent".into(), "nc".into()], iat, exp }
+        Payload { v: 1, lid: "l".into(), org: "o".into(), uid: "u".into(), email: String::new(), orgname: String::new(), name: "Asha".into(), dev, min: 2, feat: vec!["accent".into(), "nc".into()], iat, exp, oc: Vec::new() }
     }
 
     #[test]

@@ -110,6 +110,7 @@ mod tests {
             feat: feat.iter().map(|s| s.to_string()).collect(),
             iat: 0,
             exp: u64::MAX,
+            oc: vec![],
         })
     }
 

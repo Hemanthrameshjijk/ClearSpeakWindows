@@ -56,6 +56,7 @@ fn main() {
                 feat,
                 iat: now,
                 exp: now + days * 86_400,
+                oc: Vec::new(),
             };
             println!("{}", token::sign(&p, &secret));
         }
