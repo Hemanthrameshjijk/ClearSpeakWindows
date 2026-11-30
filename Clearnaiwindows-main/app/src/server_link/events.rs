@@ -9,11 +9,11 @@ const NC: &str = "mic noise (RNNoise)";
 const BVC: &str = "mic voices/noise (BVC/Hush)";
 const ACCENT: &str = "accent";
 
-pub fn call_summary(s: &crate::call_log::CallSummary, call_id: &str) -> Value {
+pub fn call_summary(s: &crate::call_log::CallSummary) -> Value {
     let pct = |name: &str| s.features_pct.iter().find(|(n, _)| n == name).map(|(_, p)| *p);
     let value = |name: &str| s.values.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).unwrap_or_default();
     json!({
-        "call_id": call_id,
+        "call_id": s.call_id,
         "start": s.start_ms,
         "end": s.end_ms,
         "duration_s": s.duration_s,
@@ -90,6 +90,7 @@ mod tests {
     #[test]
     fn call_summary_has_the_contract_fields() {
         let s = crate::call_log::CallSummary {
+            call_id: "c1".into(),
             start_ms: 1000,
             end_ms: 61_000,
             duration_s: 60,
@@ -98,7 +99,7 @@ mod tests {
             switches: vec![crate::call_log::Switch { name: "accent".into(), from: "on".into(), to: "off".into(), at_s: 5 }],
             values: vec![("accent voice".into(), "American male 2".into()), ("microphone".into(), "Headset".into())],
         };
-        let v = call_summary(&s, "c1");
+        let v = call_summary(&s);
         assert_eq!(v["call_id"], "c1");
         assert_eq!(v["duration_s"], 60);
         assert_eq!(v["features_pct"], json!({"nc": 100, "bvc": 50, "accent": 0}));

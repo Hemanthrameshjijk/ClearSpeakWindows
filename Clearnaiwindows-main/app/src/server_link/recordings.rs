@@ -71,8 +71,8 @@ fn save(list: &[Pending]) {
 }
 
 /// A recorded call ended (engine): queue its WAV and transcript for the server when the policy wants either.
-/// `stem` is the call's file name without extension.
-pub fn queue_call(stem: &Path, start_ms: u64) {
+/// `stem` is the call's file name without extension; `call_id` the id its `call.summary` event carries.
+pub fn queue_call(stem: &Path, start_ms: u64, call_id: &str) {
     if !super::outbox::enabled() {
         return;
     }
@@ -84,7 +84,7 @@ pub fn queue_call(stem: &Path, start_ms: u64) {
     let _g = LOCK.lock();
     let mut list = load();
     list.push(Pending {
-        call_id: super::outbox::uuid(),
+        call_id: call_id.to_string(),
         wav: if s.records() { with("wav") } else { String::new() },
         jsonl: if s.transcript_upload { with("jsonl") } else { String::new() },
         start_ms,

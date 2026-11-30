@@ -198,7 +198,9 @@ struct AutoRecord {
     caller_app: Option<(u32, std::time::Instant)>,
     /// The call being recorded: its files (without extension) and start (unix ms), queued for an Admin Server when it
     /// ends (`server_link::recordings`; nothing without a server).
-    recorded: Option<(std::path::PathBuf, u64)>,
+    recorded: Option<(std::path::PathBuf, u64, String)>,
+    /// The id of the call `call_log` sees now: a recording started during it takes the same id.
+    call_id_now: Option<String>,
 }
 
 /// The call app let go of the microphone (hold, or the call ended): keep capturing its sound this long, so a hold
@@ -229,6 +231,7 @@ impl AutoRecord {
         }
         let settings = host.settings.lock().unwrap().clone();
         let on = settings.record_calls;
+        self.call_id_now = calls.call_id().map(str::to_string);
         self.caller_app_tick(host, on);
         if self.armed != Some(on) {
             self.armed = Some(on);
@@ -325,7 +328,9 @@ impl AutoRecord {
                 h.recorder.start(asr_onnx::pipeline::stem_with(&stem, "wav"), pre_roll_secs);
                 let start_ms = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
                     .saturating_sub(pre_roll_secs as u64 * 1000);
-                self.recorded = Some((stem.clone(), start_ms));
+                // The call's own id when call_log already sees the call, so its summary, recording and transcript match.
+                let call_id = self.call_id_now.clone().unwrap_or_else(crate::server_link::outbox::uuid);
+                self.recorded = Some((stem.clone(), start_ms, call_id));
                 let mut header = format!("Call {}  App: {app}", self.stamp);
                 if let Some(n) = &number {
                     header.push_str(&format!("  Caller: {n}"));
@@ -366,8 +371,8 @@ impl AutoRecord {
                 h.recorder.stop();
                 h.transcript.end_call();
                 crate::log_info!("[call] recording stopped: {}", self.stamp);
-                if let Some((stem, start_ms)) = self.recorded.take() {
-                    crate::server_link::recordings::queue_call(&stem, start_ms);
+                if let Some((stem, start_ms, call_id)) = self.recorded.take() {
+                    crate::server_link::recordings::queue_call(&stem, start_ms, &call_id);
                 }
                 if self.transcript_auto {
                     self.transcript_off_from = Some(std::time::Instant::now());
@@ -1086,8 +1091,7 @@ pub fn run_engine() {
                                 crate::log_info!("{line}");
                             }
                             for s in calls.take_summaries() {
-                                let id = crate::server_link::outbox::uuid();
-                                crate::server_link::outbox::add("call.summary", crate::server_link::events::call_summary(&s, &id));
+                                crate::server_link::outbox::add("call.summary", crate::server_link::events::call_summary(&s));
                             }
                             host.quit()
                         }
@@ -1109,8 +1113,7 @@ pub fn run_engine() {
                         crate::log_info!("{line}");
                     }
                     for s in calls.take_summaries() {
-                        let id = crate::server_link::outbox::uuid();
-                        crate::server_link::outbox::add("call.summary", crate::server_link::events::call_summary(&s, &id));
+                        crate::server_link::outbox::add("call.summary", crate::server_link::events::call_summary(&s));
                     }
                     // For the Admin Server's heartbeat and live listen (cheap stores; nothing reads them without one).
                     crate::server_link::listen::set_in_call(calls.in_call());

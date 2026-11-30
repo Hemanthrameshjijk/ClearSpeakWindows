@@ -60,6 +60,9 @@ struct Call {
     /// When the call started (unix ms) and every switch changed during it, for [`CallSummary`].
     start_ms: u64,
     switches: Vec<Switch>,
+    /// This call's id, made when it starts: the same id names its summary, recording and transcript for the Admin
+    /// Server (`server_link`), so the server can join them.
+    id: String,
 }
 
 /// One change of a switch or setting during a call.
@@ -75,6 +78,8 @@ pub struct Switch {
 /// A finished call, for the Admin Server's `call.summary` event (`server_link`). No names or numbers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallSummary {
+    /// The call's id (also used for its recording and transcript).
+    pub call_id: String,
     pub start_ms: u64,
     pub end_ms: u64,
     pub duration_s: u32,
@@ -120,6 +125,11 @@ impl CallTracker {
         self.call.is_some()
     }
 
+    /// The id of the call going on now.
+    pub fn call_id(&self) -> Option<&str> {
+        self.call.as_ref().map(|c| c.id.as_str())
+    }
+
     /// The events since the last call (normally the one tick before).
     pub fn take_events(&mut self) -> Vec<CallEvent> {
         std::mem::take(&mut self.events)
@@ -158,6 +168,7 @@ impl CallTracker {
                         held: false,
                         start_ms,
                         switches: Vec::new(),
+                        id: crate::server_link::outbox::uuid(),
                     };
                     self.call = Some(call);
                     self.events.push(CallEvent::Started { apps: apps.to_vec() });
@@ -246,6 +257,7 @@ impl CallTracker {
             }
         }
         self.summaries.push(CallSummary {
+            call_id: call.id.clone(),
             start_ms: call.start_ms,
             end_ms: call.start_ms + secs as u64 * 1000,
             duration_s: secs,
@@ -571,6 +583,24 @@ mod tests {
         run(&mut t, &[], HOLD_GRACE_SECS, &feats(true, "off"));
         assert_eq!(t.take_events(), [CallEvent::Held, CallEvent::Ended { secs: START_AFTER_SECS - 1 + 30 + 60 + 10 }]);
         assert!(!t.in_call());
+    }
+
+    #[test]
+    fn one_id_names_the_call_from_start_to_summary() {
+        let mut t = CallTracker::default();
+        assert!(t.call_id().is_none());
+        run(&mut t, &["eyeBeam.exe"], 20, &feats(true, "off"));
+        let id = t.call_id().expect("in a call").to_string();
+        assert_eq!(id.len(), 36);
+        run(&mut t, &[], 30, &feats(true, "off"));
+        run(&mut t, &["eyeBeam.exe"], 5, &feats(true, "off"));
+        assert_eq!(t.call_id(), Some(id.as_str()), "a hold keeps the id");
+        run(&mut t, &[], HOLD_GRACE_SECS, &feats(true, "off"));
+        let s = t.take_summaries();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].call_id, id, "the summary carries the id the recording got at the start");
+        run(&mut t, &["eyeBeam.exe"], 20, &feats(true, "off"));
+        assert_ne!(t.call_id(), Some(id.as_str()), "the next call has its own id");
     }
 
     #[test]
