@@ -149,6 +149,9 @@ struct MainState {
     pending_tab: Tab,
     /// The license key being typed on the Profile page, and the result of the last Apply.
     license_input: String,
+    /// Activation code typed on the Profile / sign-in page, and whether it is being sent.
+    activation_input: String,
+    activating: bool,
     license_note: Option<String>,
     /// The decrypted stored token and what it currently means; refreshed on Tick.
     license_token: String,
@@ -233,6 +236,8 @@ impl MainState {
             pending_tab: Tab::Home,
             accent_paused_ticks: 0,
             license_input: String::new(),
+            activation_input: String::new(),
+            activating: false,
             license_note: None,
             license_token,
             license_status: license::Status::SignIn,
@@ -336,6 +341,10 @@ pub enum Message {
     /// Choose a `.lic` file; its text is read and applied like a pasted license.
     ImportLicenseFile,
     LicenseFileRead(Option<String>),
+    /// Activation code typed; Activate pressed; the server's answer (Ok = who the license is for).
+    ActivationInput(String),
+    Activate,
+    Activated(Result<String, String>),
     /// Accent conversion on/off - its own switch, independent of BVC.
     ToggleAccent(bool),
     /// Accent voice picker (label from `accent_onnx::VOICE_CHOICES`).
@@ -601,7 +610,9 @@ fn compute_license(token: &str) -> license::Status {
     if let Some(s) = crate::dev_code::status(token, now_secs()) {
         return s;
     }
-    license::status(token, &crate::license_key::PUBLIC_KEY, &crate::device_id::texts(), now_secs())
+    let devices = crate::device_id::texts();
+    let token = crate::online_license::best_token(token, &devices, now_secs());
+    license::status(&token, &crate::license_key::PUBLIC_KEY, &devices, now_secs())
 }
 
 fn persist(settings: &Settings) {
@@ -772,6 +783,45 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
             },
             Message::LicenseFileRead,
         );
+    }
+    if matches!(message, Message::Activate) {
+        if let Screen::Main(state) = screen {
+            let code = state.activation_input.trim().to_string();
+            if code.is_empty() || state.activating {
+                return iced::Task::none();
+            }
+            state.activating = true;
+            state.license_note = Some("Activating... ".to_string());
+            return iced::Task::perform(
+                async move {
+                    // The request blocks (network); run it on its own thread and wait without blocking the window.
+                    let (tx, rx) = iced::futures::channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::online_license::activate(&code));
+                    });
+                    rx.await.unwrap_or_else(|_| Err("Activation stopped unexpectedly. Try again.".to_string()))
+                },
+                Message::Activated,
+            );
+        }
+        return iced::Task::none();
+    }
+    if let Message::Activated(result) = message {
+        if let Screen::Main(state) = screen {
+            state.activating = false;
+            match result {
+                Ok(name) => {
+                    state.activation_input.clear();
+                    state.settings.user_name = name.clone();
+                    state.license_status = compute_license(&state.license_token);
+                    state.license_note = Some(format!("Activated. Licensed to {name}. ClearSpeak checks in with your organisation's server every few hours."));
+                    crate::log_info!("[license] activated online: {}", crate::diag::license_line(&state.license_status, now_secs()));
+                    persist(&state.settings);
+                }
+                Err(e) => state.license_note = Some(e),
+            }
+        }
+        return iced::Task::none();
     }
     if let Message::LicenseFileRead(text) = message {
         if let Screen::Main(state) = screen {
@@ -1248,6 +1298,14 @@ fn update_main(state: &mut MainState, message: Message) {
             state.license_input = key;
             state.license_note = None;
         }
+        Message::ActivationInput(code) => {
+            state.activation_input = code;
+            if !state.activating {
+                state.license_note = None;
+            }
+        }
+        // Handled before update_main (they start or finish a background task).
+        Message::Activate | Message::Activated(_) => {}
         Message::ApplyLicense => {
             let key = state.license_input.trim().to_string();
             let devices = crate::device_id::texts();
@@ -1303,6 +1361,7 @@ fn update_main(state: &mut MainState, message: Message) {
         }
         Message::SignOut => {
             crate::log_info!("[license] signed out by the user");
+            crate::online_license::forget();
             state.settings.license_key.clear();
             state.license_token.clear();
             state.settings.user_name.clear();

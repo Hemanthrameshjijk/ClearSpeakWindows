@@ -36,6 +36,8 @@ pub fn status_for(settings: &Settings, devices: &[String], now: u64, registry_ma
     if let Some(s) = crate::dev_code::status(&token, now) {
         return s;
     }
+    // An activated PC: the token from its latest check-in, unless a newer license was pasted by hand.
+    let token = crate::online_license::best_token(&token, devices, now);
     license::status(&token, &crate::license_key::PUBLIC_KEY, devices, now)
 }
 

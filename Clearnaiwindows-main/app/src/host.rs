@@ -973,6 +973,8 @@ pub fn run_engine() {
     {
         let host = host.clone();
         crate::device_id::start_reading();
+        // Activated PCs check in with the license server (fresh token, revocation, admin's message).
+        crate::online_license::spawn_checkin_thread();
         let _ = thread::Builder::new().name("clearspeak-license-gate".into()).spawn(move || {
             let mut last_logged = String::new();
             // What the license allowed at the previous check; a feature allowed again is restored from the settings.

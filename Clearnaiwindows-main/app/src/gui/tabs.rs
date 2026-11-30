@@ -538,6 +538,50 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// "Activate with code": shown when this build knows a license server. The admin makes a one-time code on the
+/// server's Activate page; the PC gets its license by itself and then checks in every few hours.
+fn activation_box(state: &MainState) -> Option<Element<'_, Message>> {
+    if crate::online_license::server_url().is_empty() {
+        return None;
+    }
+    let t = style::tokens_for(state.settings.theme_dark);
+    let mut go = btn(text(if state.activating { "Activating..." } else { "Activate" }).size(13).font(bold())).padding([9, 18]).style(style::primary);
+    if !state.activating && !state.activation_input.trim().is_empty() {
+        go = go.on_press(Message::Activate);
+    }
+    Some(
+        column![
+            text("Activation code").size(13).color(t.muted),
+            row![
+                text_input("XXXX-XXXX-XXXX", &state.activation_input)
+                    .on_input(Message::ActivationInput)
+                    .on_submit(Message::Activate)
+                    .padding([10, 12])
+                    .size(15)
+                    .font(iced::Font::MONOSPACE)
+                    .width(Length::Fill),
+                go,
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center),
+            text("Got a code from your admin? Type it here; this PC needs the internet for it.").size(12).color(t.muted),
+        ]
+        .spacing(6)
+        .into(),
+    )
+}
+
+/// Online state and the admin's notes, for the Profile page.
+fn online_lines(state: &MainState) -> Option<Element<'_, Message>> {
+    let t = style::tokens_for(state.settings.theme_dark);
+    let line = crate::online_license::status_line(now_secs())?;
+    let mut col = column![text(line).size(13).color(t.muted)].spacing(4);
+    for n in crate::online_license::notices() {
+        col = col.push(text(n).size(13).color(t.warning));
+    }
+    Some(col.into())
+}
+
 /// The full window shows the sign-in page instead of the app until this PC has a working license.
 pub fn needs_sign_in(state: &MainState) -> bool {
     matches!(state.license_status, license::Status::SignIn | license::Status::Ended)
@@ -571,7 +615,11 @@ fn sign_in_form(state: &MainState, small: bool) -> Element<'_, Message> {
         ("Sign in to continue", "Your license has ended or does not belong to this PC. Paste a current license from your admin to continue.")
     };
     let code = crate::device_id::code().unwrap_or_else(|| "Reading this PC...".to_string());
-    let mut form = column![
+    let mut form = column![].spacing(12);
+    if let Some(a) = activation_box(state) {
+        form = form.push(a).push(text("Or, without a code:").size(12).color(t.muted));
+    }
+    let mut form = form.push(column![
         text("This PC's Device Code").size(13).color(t.muted),
         row![
             text(code).size(if small { 13 } else { 17 }).font(iced::Font::MONOSPACE).width(Length::Fill),
@@ -592,7 +640,7 @@ fn sign_in_form(state: &MainState, small: bool) -> Element<'_, Message> {
         ]
         .spacing(10),
     ]
-    .spacing(12);
+    .spacing(12));
     if let Some(note) = &state.license_note {
         form = form.push(text(note.clone()).size(13).color(t.warning));
     }
@@ -667,6 +715,15 @@ fn profile_tab(state: &MainState) -> Element<'_, Message> {
     let mut licence = column![
         card_head(state, icons::SHIELD, style::Accent::Blue, "License", None, "Your admin issues a license for this PC. It works offline until it expires.", None),
         text(ui_logic::license_line(&status, now_secs())).size(14).color(status_color),
+    ]
+    .spacing(16);
+    if let Some(o) = online_lines(state) {
+        licence = licence.push(o);
+    }
+    if let Some(a) = activation_box(state) {
+        licence = licence.push(a);
+    }
+    let mut licence = licence.push(column![
         column![
             text("This PC's Device Code").size(13).color(t.muted),
             row![
@@ -685,7 +742,7 @@ fn profile_tab(state: &MainState) -> Element<'_, Message> {
         ]
         .spacing(10),
     ]
-    .spacing(16);
+    .spacing(16));
     if matches!(status, license::Status::Licensed(_)) {
         licence = licence.push(
             row![

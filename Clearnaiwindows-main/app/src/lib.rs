@@ -31,6 +31,7 @@ pub mod gui;
 pub mod ipc;
 pub mod license_gate;
 pub mod license_key;
+pub mod online_license;
 pub mod logging;
 pub mod settings;
 pub mod setup;

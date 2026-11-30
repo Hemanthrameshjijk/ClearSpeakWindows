@@ -7,6 +7,7 @@
 //! There is no free trial in the app: a trial is simply a short license issued by the server.
 
 pub mod device;
+pub mod online;
 pub mod token;
 
 pub use token::{Payload, TokenError};
