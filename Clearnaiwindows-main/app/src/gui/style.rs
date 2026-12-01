@@ -3,7 +3,14 @@
 //! [`Tokens`], so light and dark stay consistent.
 
 use iced::widget::{button as button_widget, container, pick_list, progress_bar, text_input, toggler, Button};
-use iced::{Border, Color, Element, Shadow, Theme, Vector};
+use iced::{Border, Color, Element, Shadow, Theme};
+
+/// No drop shadows anywhere. On PCs whose graphics driver iced's GPU renderer cannot use (old Intel HD drivers, many
+/// RustDesk PCs) iced 0.14 draws in software and redraws only what changed; it paints a box's shadow without clipping
+/// it to that changed part, so every redraw added the card's shadow over the whole card while its background was
+/// repainted only where something changed: the window turned darker every second until black.
+#[allow(dead_code)]
+pub const NO_SHADOWS: () = ();
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
@@ -80,7 +87,7 @@ pub fn card(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(t.surface.into()),
         border: Border { color: t.line, width: 1.0, radius: 12.0.into() },
-        shadow: Shadow { color: Color::from_rgba(0.10, 0.17, 0.30, 0.04), offset: Vector::new(0.0, 4.0), blur_radius: 14.0 },
+        shadow: Shadow::default(), // no shadows: see `style::NO_SHADOWS`
         ..Default::default()
     }
 }
@@ -264,7 +271,7 @@ pub fn keycap(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(t.soft.into()),
         border: Border { color: t.line_strong, width: 1.0, radius: 6.0.into() },
-        shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.08), offset: Vector::new(0.0, 1.0), blur_radius: 0.0 },
+        shadow: Shadow::default(), // no shadows: see `style::NO_SHADOWS`
         ..Default::default()
     }
 }

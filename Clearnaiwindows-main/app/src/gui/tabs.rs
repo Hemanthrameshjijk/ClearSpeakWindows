@@ -1331,7 +1331,7 @@ pub fn view_bar(state: &MainState) -> Element<'_, Message> {
     let pill = container(inner).padding([6, 11]).style(move |_| container::Style {
         background: Some(panel_bg.into()),
         border: iced::Border { color: line, width: 1.0, radius: 15.0.into() },
-        shadow: iced::Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.18), offset: iced::Vector::new(0.0, 3.0), blur_radius: 10.0 },
+        shadow: iced::Shadow::default(), // no shadows: see `style::NO_SHADOWS`
         ..Default::default()
     });
     // Press anywhere that is not a control to drag the (undecorated) window.
@@ -1569,7 +1569,7 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
     let panel = container(col).padding(14).width(Length::Fill).height(Length::Fill).style(move |_| container::Style {
         background: Some(panel_bg.into()),
         border: iced::Border { color: line, width: 1.0, radius: 16.0.into() },
-        shadow: iced::Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.18), offset: iced::Vector::new(0.0, 3.0), blur_radius: 10.0 },
+        shadow: iced::Shadow::default(), // no shadows: see `style::NO_SHADOWS`
         ..Default::default()
     });
     // Press anywhere that is not a control to drag the (undecorated) window.
