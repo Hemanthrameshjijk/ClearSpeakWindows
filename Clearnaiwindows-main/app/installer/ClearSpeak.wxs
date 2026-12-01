@@ -15,7 +15,7 @@
   .exe installer is removed silently first, keeping the user's settings.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
-  <Package Name="ClearSpeak" Manufacturer="ClearSpeak" Version="$(var.Version)" UpgradeCode="09A09C0F-B36C-48E5-B9FE-87AE322B44EA"
+  <Package Name="ClearSpeak" Manufacturer="ClearSpeak" Version="$(var.Version)" ProductCode="$(var.ProductCode)" UpgradeCode="09A09C0F-B36C-48E5-B9FE-87AE322B44EA"
            Scope="perMachine" Compressed="yes" InstallerVersion="500" Language="1033">
     <SummaryInformation Description="ClearSpeak $(var.Version)" />
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of ClearSpeak is already installed." />

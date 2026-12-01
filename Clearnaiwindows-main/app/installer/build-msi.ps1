@@ -56,7 +56,10 @@ foreach ($f in @("catalog.json", "features.npz", "american_voices.npz", "convert
 foreach ($f in @("fast_conformer_with_laughter_MatMul_qu8.ort", "vocab.txt")) { Add-File (Find-Asset "assets\asr_models\$f") "asr_models\$f" -Optional }
 
 $out = Join-Path $release "ClearSpeak.msi"
-& $Wix build -arch x64 -ext $UtilExt -d "Version=$version" -d "Payload=$stage" -d "AppDir=$app" -o $out (Join-Path $PSScriptRoot "ClearSpeak.wxs")
+# A new product code on every build: with the same code (WiX derived it from the package, so two builds of the same
+# version shared it) Windows treats the new MSI as "change the installed copy" and never replaces the files.
+$productCode = "{" + [guid]::NewGuid().ToString().ToUpper() + "}"
+& $Wix build -arch x64 -ext $UtilExt -d "Version=$version" -d "ProductCode=$productCode" -d "Payload=$stage" -d "AppDir=$app" -o $out (Join-Path $PSScriptRoot "ClearSpeak.wxs")
 if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 Remove-Item -Force (Join-Path $release "ClearSpeak.wixpdb") -ErrorAction SilentlyContinue
 $mb = [math]::Round((Get-Item $out).Length / 1MB)
