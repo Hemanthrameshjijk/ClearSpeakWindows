@@ -63,6 +63,14 @@ jobs:
         working-directory: app
         run: makensis installer.nsi
 
+      # The same program as an MSI, for IT deployment (Intune / SCCM / Group Policy): see app/installer/build-msi.ps1.
+      - name: Build ClearSpeak.msi
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+          ./app/installer/build-msi.ps1
+
       # Two programs: clearspeak.exe (the window) and clearspeak-engine.exe (the background engine). Keep them in the
       # same folder; the window starts the engine if it is not running.
       - name: Upload raw executables (portable, no install needed)
@@ -79,4 +87,11 @@ jobs:
         with:
           name: ClearSpeak-Setup
           path: target/release/ClearSpeak-Setup.exe
+          if-no-files-found: error
+
+      - name: Upload ClearSpeak.msi
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClearSpeak-msi
+          path: target/release/ClearSpeak.msi
           if-no-files-found: error

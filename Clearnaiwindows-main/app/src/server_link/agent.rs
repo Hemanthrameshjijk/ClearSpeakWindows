@@ -1,5 +1,7 @@
 //! `%ProgramData%\ClearSpeak\agent.json`: the Admin Server's address and, optionally, an enrolment token, written by
 //! the installer from the Admin Server's Downloads page. Read-only for the app (it never writes ProgramData).
+//! Without that file, the same values come from the registry (`HKLM\SOFTWARE\Policies\ClearSpeak`: `ServerUrl`,
+//! `EnrollToken`, `UpdateRing`), which the MSI (`SERVER=` / `ENROLL=`) or a Group Policy writes.
 //!
 //!     {"server_url": "https://clearspeak.company.local", "enroll_token": "CSE1-....", "update_ring": "everyone"}
 
@@ -18,18 +20,74 @@ fn path() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|d| PathBuf::from(d).join("ClearSpeak").join("agent.json"))
 }
 
-/// The file's contents with the address tidied (no trailing slash). `None` when there is no file or it is not JSON.
+/// The file's contents with the address tidied (no trailing slash), else the registry values. `None` when neither has
+/// a server address (or the file is not JSON).
 pub fn load() -> Option<AgentConfig> {
-    parse(&std::fs::read_to_string(path()?).ok()?)
+    if let Some(p) = path().filter(|p| p.is_file()) {
+        return parse(&std::fs::read_to_string(p).ok()?);
+    }
+    from_registry()
 }
 
 /// A file the installer wrote may start with a byte-order mark.
 pub fn parse(text: &str) -> Option<AgentConfig> {
-    let mut c: AgentConfig = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    serde_json::from_str::<AgentConfig>(text.trim_start_matches('\u{feff}')).ok().map(tidy)
+}
+
+fn tidy(mut c: AgentConfig) -> AgentConfig {
     c.server_url = c.server_url.trim().trim_end_matches('/').to_string();
     c.enroll_token = c.enroll_token.trim().to_string();
     c.update_ring = c.update_ring.trim().to_string();
-    Some(c)
+    c
+}
+
+/// `HKLM\SOFTWARE\Policies\ClearSpeak`, tidied the same way. `None` without a `ServerUrl`.
+fn from_registry() -> Option<AgentConfig> {
+    let c = tidy(AgentConfig {
+        server_url: reg::read("ServerUrl").unwrap_or_default(),
+        enroll_token: reg::read("EnrollToken").unwrap_or_default(),
+        update_ring: reg::read("UpdateRing").unwrap_or_default(),
+    });
+    (!c.server_url.is_empty()).then_some(c)
+}
+
+#[cfg(windows)]
+mod reg {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
+
+    pub fn read(name: &str) -> Option<String> {
+        let name = HSTRING::from(name);
+        let key = w!("SOFTWARE\\Policies\\ClearSpeak");
+        let mut size = 0u32;
+        // SAFETY: standard two-call pattern: ask for the size, then read into a buffer of that size.
+        unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key, PCWSTR(name.as_ptr()), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, None, None, Some(&mut size))
+                .ok()
+                .ok()?;
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key,
+                PCWSTR(name.as_ptr()),
+                RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                None,
+                Some(buf.as_mut_ptr() as *mut _),
+                Some(&mut size),
+            )
+            .ok()
+            .ok()?;
+            let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod reg {
+    pub fn read(_name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// The server address from `agent.json`, or "" when there is none.
@@ -37,9 +95,9 @@ pub fn server_url() -> String {
     load().map(|c| c.server_url).unwrap_or_default()
 }
 
-/// An `agent.json` exists (the installer set this PC up for an Admin Server).
+/// The installer (or a Group Policy) set this PC up for an Admin Server: `agent.json` or the registry values.
 pub fn present() -> bool {
-    path().is_some_and(|p| p.is_file())
+    path().is_some_and(|p| p.is_file()) || from_registry().is_some()
 }
 
 #[cfg(test)]

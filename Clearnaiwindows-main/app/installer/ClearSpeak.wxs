@@ -1,0 +1,94 @@
+<!--
+  ClearSpeak MSI (WiX Toolset 5), for IT deployment by Group Policy, Intune or SCCM. Built by build-msi.ps1, which
+  stages the program, libraries and models into one folder ($(var.Payload)) first.
+
+  Silent install pointed at an Admin Server:
+      msiexec /i ClearSpeak.msi /qn SERVER=https://clearspeak.company.local ENROLL=CSE1-...
+  Properties:
+      SERVER, ENROLL    written to HKLM\SOFTWARE\Policies\ClearSpeak (ServerUrl, EnrollToken), which the app reads when
+                        there is no %ProgramData%\ClearSpeak\agent.json. Kept on uninstall and upgrade (like agent.json).
+      AUTOSTART=1       start ClearSpeak at every user's sign-in (HKLM Run). Default: the app's own per-user switch.
+      DESKTOP_SHORTCUT=0  no desktop shortcut (default 1).
+
+  Same files and folder as the .exe installer (installer.nsi), except: VB-CABLE is not bundled (its licence does not
+  allow it in a product, and its setup is interactive) - deploy the driver separately. A ClearSpeak installed by the
+  .exe installer is removed silently first, keeping the user's settings.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="ClearSpeak" Manufacturer="ClearSpeak" Version="$(var.Version)" UpgradeCode="09A09C0F-B36C-48E5-B9FE-87AE322B44EA"
+           Scope="perMachine" Compressed="yes" InstallerVersion="500" Language="1033">
+    <SummaryInformation Description="ClearSpeak $(var.Version)" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of ClearSpeak is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" MaximumUncompressedMediaSize="2000" />
+
+    <Launch Condition="VersionNT64" Message="ClearSpeak needs 64-bit Windows 10 or 11." />
+
+    <Icon Id="ClearSpeakIcon" SourceFile="$(var.AppDir)\assets\clearspeak.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ClearSpeakIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://clearspeak.quantanex.io" />
+    <Property Id="DESKTOP_SHORTCUT" Value="1" />
+    <Property Id="AUTOSTART" Secure="yes" />
+    <Property Id="SERVER" Secure="yes" />
+    <Property Id="ENROLL" Secure="yes" Hidden="yes" />
+
+    <!-- The .exe (NSIS) installer's install: 32-bit view of the uninstall key, InstallLocation has no trailing slash. -->
+    <Property Id="NSISDIR">
+      <RegistrySearch Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\ClearSpeak" Name="InstallLocation"
+                      Type="raw" Bitness="always32" />
+    </Property>
+    <!-- `_?=` makes the NSIS uninstaller run in place and wait; it removes the program files, shortcuts and its
+         Apps & Features entry, never %LOCALAPPDATA%\ClearSpeak (settings, license, logs). -->
+    <CustomAction Id="RemoveExeInstall" Directory="ProgramFiles64Folder" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[NSISDIR]\Uninstall.exe&quot; /S _?=[NSISDIR]" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveExeInstall" After="InstallInitialize" Condition="NSISDIR AND NOT Installed AND NOT REMOVE" />
+    </InstallExecuteSequence>
+
+    <!-- A running ClearSpeak locks its files: stop it first (the engine restarts at the next sign-in or start). -->
+    <util:CloseApplication Id="CloseEngine" Target="clearspeak-engine.exe" TerminateProcess="1" RebootPrompt="no" />
+    <util:CloseApplication Id="CloseWindow" Target="clearspeak.exe" TerminateProcess="1" RebootPrompt="no" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ClearSpeak" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="MenuFolder" Name="ClearSpeak" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="ClearSpeak" AllowAbsent="no">
+      <Files Directory="INSTALLFOLDER" Include="$(var.Payload)\**" />
+
+      <!-- The NSIS uninstaller run in place cannot delete itself. -->
+      <Component Id="OldUninstaller" Directory="INSTALLFOLDER" Guid="B3F9A01C-39E5-4592-B2E6-F3F54CB95125">
+        <RemoveFile Id="OldUninstallExe" Name="Uninstall.exe" On="install" />
+        <RegistryValue Root="HKLM" Key="Software\ClearSpeak\Installer" Name="msi" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+
+      <Component Id="MenuShortcuts" Directory="MenuFolder" Guid="9F139986-3C42-4E3D-8A9C-6CC57C59DEEA">
+        <Shortcut Id="MenuApp" Name="ClearSpeak" Target="[INSTALLFOLDER]clearspeak.exe" WorkingDirectory="INSTALLFOLDER" />
+        <util:InternetShortcut Id="VbCableLink" Name="Get VB-CABLE A+B (call audio)" Target="https://vb-audio.com/Cable/" />
+        <RemoveFolder Id="RemoveMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKLM" Key="Software\ClearSpeak\Installer" Name="menu" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="6349E738-C446-4A93-BC30-CEB28FB4E705" Condition="DESKTOP_SHORTCUT = &quot;1&quot;">
+        <Shortcut Id="DesktopApp" Name="ClearSpeak" Target="[INSTALLFOLDER]clearspeak.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\ClearSpeak\Installer" Name="desktop" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+
+      <Component Id="AutoStart" Directory="INSTALLFOLDER" Guid="1C4E2B9A-7D3F-4E55-9A61-2F0B8C7D5E31" Condition="AUTOSTART = &quot;1&quot;">
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="ClearSpeak (all users)"
+                       Value="&quot;[INSTALLFOLDER]clearspeak-engine.exe&quot;" Type="string" KeyPath="yes" />
+      </Component>
+
+      <!-- Admin Server address and enrolment token: permanent, so an upgrade or uninstall keeps them (like agent.json). -->
+      <Component Id="ServerUrl" Directory="INSTALLFOLDER" Guid="5A8D3C21-0B7E-4F96-8E14-3D2C6B9A7F02" Permanent="yes" Condition="SERVER">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\ClearSpeak" Name="ServerUrl" Value="[SERVER]" Type="string" KeyPath="yes" />
+      </Component>
+      <Component Id="EnrollToken" Directory="INSTALLFOLDER" Guid="E7B2914C-5F3A-4D08-B6C1-9A0E2D4F8B63" Permanent="yes" Condition="ENROLL">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\ClearSpeak" Name="EnrollToken" Value="[ENROLL]" Type="string" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>
