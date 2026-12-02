@@ -20,6 +20,7 @@
 
 pub mod agent;
 pub mod client;
+pub mod conn;
 pub mod enrol;
 pub mod events;
 pub mod heartbeat;
@@ -74,6 +75,43 @@ pub fn sign_out() {
         f();
     }
     update_live(|l| l.sign_out_gen += 1);
+}
+
+/// Sends what waits on this PC right now (events, finished recordings and transcripts, today's and yesterday's
+/// logs), best effort: before a sign-out, so nothing already recorded is stranded on the PC.
+pub fn flush(client: &client::Client) {
+    if let Err(e) = outbox::flush(client) {
+        crate::log_info!("[server] events not all sent before stopping ({e})");
+    }
+    recordings::flush(client);
+    let _ = logs::collect(client, &crate::setup::app_data_dir());
+}
+
+/// The admin switched this PC, its person, license or organisation off: send what waits (when the server still
+/// takes it), tell the agent why, and sign out, which switches every feature off (`license_gate`). Signing in again
+/// needs the admin: the server refuses this PC's heartbeats and its installer's enrolment from now on.
+pub fn switched_off(client: Option<&client::Client>, why: &str) {
+    crate::log_error!("[server] switched off by the admin: {why}");
+    if let Some(c) = client {
+        flush(c);
+    }
+    show_message(why);
+    sign_out();
+    conn::idle();
+    publish_link();
+}
+
+/// Tells the window how the link to the Admin Server is doing (called after every heartbeat).
+pub fn publish_link() {
+    let link = crate::ipc::LinkWire {
+        state: conn::state(),
+        last_ok: conn::last_ok(),
+        waiting: (outbox::count() + recordings::waiting()) as u32,
+        why: conn::why(),
+    };
+    if live().link != link {
+        update_live(|l| l.link = link);
+    }
 }
 
 /// The policy's feature modes now (all "agent's choice" without a server or a valid policy). Called by the engine's

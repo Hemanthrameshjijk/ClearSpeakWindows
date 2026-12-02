@@ -1,5 +1,6 @@
-//! Logs to the Admin Server: once a day the previous day's lines of the engine's and the window's logs, gzipped, to
-//! `POST /v2/agent/logs?name=<file>&day=<YYYY-MM-DD>`; today's and yesterday's at once for a `collect_logs` command.
+//! Logs to the Admin Server: every finished day's lines of the engine's and the window's logs (and of their rolled-over
+//! `.old` files), gzipped, to `POST /v2/agent/logs?name=<file>&day=<YYYY-MM-DD>`. Days missed while the PC was off or
+//! offline are sent when it is back (up to [`CATCH_UP_DAYS`]); today's and yesterday's at once for `collect_logs`.
 //! Only with a server and the policy's `log_upload` on (the default).
 //!
 //! The log shares (`logging::DEFAULT_LOG_SHARES`) are replaced only when a valid policy from the server says
@@ -12,6 +13,8 @@ use std::path::Path;
 pub const LOG_NAMES: [&str; 2] = ["clearspeak.log", "clearspeak-window.log"];
 const MAX_UPLOAD: usize = 20 * 1024 * 1024;
 const SENT_FILE: &str = "logs_sent.json";
+/// How far back missed days are still sent.
+pub const CATCH_UP_DAYS: usize = 14;
 
 /// The logs go to the server instead of the shares: a server, and its policy says so.
 pub fn replace_shares() -> bool {
@@ -90,7 +93,13 @@ pub fn today() -> String {
 /// Uploads `day`'s lines of each log in `dir`. Ok when every log that has lines for that day was stored.
 pub fn upload_day(client: &super::client::Client, dir: &Path, day: &str) -> Result<(), super::client::CallError> {
     for name in LOG_NAMES {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
+        // The rolled-over file first (older lines), then the current one.
+        let mut bytes = std::fs::read(dir.join(format!("{name}.old"))).unwrap_or_default();
+        match std::fs::read(dir.join(name)) {
+            Ok(b) => bytes.extend_from_slice(&b),
+            Err(_) if bytes.is_empty() => continue,
+            Err(_) => {}
+        }
         let lines = day_lines(&String::from_utf8_lossy(&bytes), day);
         if lines.is_empty() {
             continue;
@@ -114,23 +123,42 @@ fn last_sent() -> String {
         .unwrap_or_default()
 }
 
-/// Once a day: yesterday's logs, when the policy allows. Called by the link thread every few minutes.
+/// The finished days still to send, oldest first: the days after `last_sent` up to yesterday, at most
+/// [`CATCH_UP_DAYS`] of them. Pure.
+pub fn days_to_send(last_sent: &str, today: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut day = today.to_string();
+    while out.len() < CATCH_UP_DAYS {
+        let Some(prev) = previous_day(&day) else { break };
+        if prev.as_str() <= last_sent {
+            break;
+        }
+        out.push(prev.clone());
+        day = prev;
+    }
+    out.reverse();
+    out
+}
+
+/// Every finished day not sent yet, oldest first, when the policy allows. Called by the link thread every few
+/// minutes and as soon as the connection comes back; stops at the first failure and carries on from there later.
 pub fn daily(client: &super::client::Client, dir: &Path) {
     if !super::outbox::enabled() || !super::policy::settings().log_upload {
         return;
     }
-    let Some(yesterday) = previous_day(&today()) else { return };
-    if last_sent() == yesterday {
-        return;
-    }
-    match upload_day(client, dir, &yesterday) {
-        Ok(()) => {
-            if let Some(p) = super::local_file(SENT_FILE) {
-                let _ = super::write_atomic(&p, serde_json::json!({ "day": yesterday }).to_string().as_bytes());
+    for day in days_to_send(&last_sent(), &today()) {
+        match upload_day(client, dir, &day) {
+            Ok(()) => {
+                if let Some(p) = super::local_file(SENT_FILE) {
+                    let _ = super::write_atomic(&p, serde_json::json!({ "day": day }).to_string().as_bytes());
+                }
+                crate::log_info!("[server] logs of {day} uploaded");
             }
-            crate::log_info!("[server] logs of {yesterday} uploaded");
+            Err(e) => {
+                crate::log_info!("[server] logs of {day} not uploaded ({e}); trying again later");
+                return;
+            }
         }
-        Err(e) => crate::log_info!("[server] logs of {yesterday} not uploaded ({e}); trying again later"),
     }
 }
 
@@ -166,6 +194,16 @@ mod tests {
         assert_eq!(previous_day("2028-03-01").as_deref(), Some("2028-02-29"));
         assert_eq!(previous_day("2027-01-01").as_deref(), Some("2026-12-31"));
         assert_eq!(previous_day("junk"), None);
+    }
+
+    #[test]
+    fn missed_days_are_caught_up_oldest_first() {
+        assert_eq!(days_to_send("2026-11-29", "2026-11-30"), Vec::<String>::new(), "yesterday already sent");
+        assert_eq!(days_to_send("2026-11-27", "2026-11-30"), vec!["2026-11-28", "2026-11-29"]);
+        assert_eq!(days_to_send("2026-02-27", "2026-03-02"), vec!["2026-02-28", "2026-03-01"]);
+        let first = days_to_send("", "2026-11-30");
+        assert_eq!(first.len(), CATCH_UP_DAYS, "never sent: the last two weeks");
+        assert_eq!(first.last().map(String::as_str), Some("2026-11-29"));
     }
 
     #[test]

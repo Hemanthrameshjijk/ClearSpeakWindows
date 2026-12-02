@@ -54,7 +54,14 @@ pub fn spawn(state: Box<dyn Fn() -> super::heartbeat::EngineState + Send>) {
         let mut next_policy = Instant::now();
         let mut failures = 0u32;
         let mut next_logs = Instant::now() + Duration::from_secs(120);
+        let mut seen = super::conn::wake_gen();
         loop {
+            if super::conn::woke(&mut seen) {
+                // Back online: missed logs and a policy that may have changed meanwhile, now.
+                next_logs = Instant::now();
+                failures = 0;
+                next_policy = Instant::now();
+            }
             if let Some(client) = super::client::Client::load() {
                 if Instant::now() >= next_logs {
                     next_logs = Instant::now() + Duration::from_secs(600);

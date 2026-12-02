@@ -102,7 +102,26 @@ pub struct Reply {
     pub commands: Vec<Command>,
     #[serde(default)]
     pub update: Option<UpdateInfo>,
+    /// Whether this PC may still use ClearSpeak (an older server sends nothing: allowed).
+    #[serde(default)]
+    pub access: Option<Access>,
 }
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct Access {
+    #[serde(default = "yes")]
+    pub ok: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// "This PC was switched off" after this many 401 answers in a row (one could be a bad moment, not a decision).
+const OFF_AFTER_401: u32 = 3;
+static UNAUTHORISED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The heartbeat body. Pure.
 pub fn body(s: &EngineState, state: &str, policy_ver: u64, outbox: usize, license_exp: u64) -> Value {
@@ -175,6 +194,7 @@ fn run(client: &super::client::Client, c: &Command) -> Result<String, String> {
         "collect_logs" => super::logs::collect(client, &crate::setup::app_data_dir()).map(|_| String::new()),
         "sign_out" => {
             crate::log_info!("[server] signed out by the admin");
+            super::flush(client);
             super::sign_out();
             Ok(String::new())
         }
@@ -207,11 +227,34 @@ fn beat(client: &super::client::Client, state: &EngineState, frames_before: Opti
     if let Some(p) = problem_text(state, stalled) {
         b["problem"] = json!(p);
     }
+    use std::sync::atomic::Ordering::Relaxed;
     let r: Reply = match client.post("/v2/agent/heartbeat", &b) {
         Ok(r) => r,
-        Err(super::client::CallError::Http(404, _)) => return NOT_THERE,
-        Err(_) => return EVERY,
+        Err(super::client::CallError::Http(404, _)) => {
+            super::conn::failed("this server has no Admin Server API");
+            return NOT_THERE;
+        }
+        Err(super::client::CallError::Http(401, detail)) => {
+            super::conn::failed(&format!("the server does not accept this PC: {detail}"));
+            if UNAUTHORISED.fetch_add(1, Relaxed) + 1 >= OFF_AFTER_401 {
+                UNAUTHORISED.store(0, Relaxed);
+                // The server refuses this PC itself (revoked): nothing more can be sent, so only stop.
+                super::switched_off(None, "Your admin switched ClearSpeak off on this PC.");
+            }
+            return EVERY;
+        }
+        Err(e) => {
+            super::conn::failed(&e.to_string());
+            return EVERY;
+        }
     };
+    UNAUTHORISED.store(0, Relaxed);
+    super::conn::ok();
+    if let Some(a) = r.access.as_ref().filter(|a| !a.ok) {
+        let why = if a.reason.trim().is_empty() { "Your admin switched off your ClearSpeak access." } else { a.reason.trim() };
+        super::switched_off(Some(client), why);
+        return EVERY;
+    }
     if r.policy_ver > policy_ver {
         super::link::request_policy();
     }
@@ -244,9 +287,13 @@ pub fn spawn(state: Box<dyn Fn() -> EngineState + Send>) {
             let now = state();
             let wait = match client {
                 Some(client) => beat(&client, &now, frames_before),
-                None => EVERY,
+                None => {
+                    super::conn::idle();
+                    EVERY
+                }
             };
             frames_before = Some(now.mic_frames);
+            super::publish_link();
             std::thread::sleep(wait);
         }
     });

@@ -573,11 +573,56 @@ fn activation_box(state: &MainState) -> Option<Element<'_, Message>> {
     )
 }
 
+/// "3 items", "1 item".
+fn items(n: u32) -> String {
+    if n == 1 { "1 item".into() } else { format!("{n} items") }
+}
+
+/// "5 min ago", "2 h ago", "just now".
+fn ago(now: u64, then: u64) -> String {
+    let s = now.saturating_sub(then);
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=172_799 => format!("{} h ago", s / 3600),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
+/// The Admin Server connection in one line, and whether it is a problem (`None` without a server). Pure.
+pub fn link_line(l: &crate::ipc::LinkWire, now: u64) -> Option<(String, bool)> {
+    use crate::server_link::conn::{CONNECTED, UNREACHABLE};
+    let waiting = if l.waiting == 0 { "nothing waiting to send".to_string() } else { format!("{} waiting to send", items(l.waiting)) };
+    match l.state {
+        CONNECTED => Some((format!("Admin Server: connected \u{00B7} {waiting}"), false)),
+        UNREACHABLE => {
+            let since = if l.last_ok == 0 { "since ClearSpeak started".to_string() } else { format!("last reached {}", ago(now, l.last_ok)) };
+            let keep = if l.waiting == 0 {
+                "New calls, recordings and logs are kept on this PC".to_string()
+            } else {
+                format!("{} kept on this PC", items(l.waiting))
+            };
+            Some((format!("Not connected to the Admin Server ({since}). {keep} and sent automatically when the connection is back."), true))
+        }
+        _ => None,
+    }
+}
+
 /// Online state and the admin's notes, for the Profile page.
 fn online_lines(state: &MainState) -> Option<Element<'_, Message>> {
     let t = style::tokens_for(state.settings.theme_dark);
-    let line = crate::online_license::status_line(now_secs())?;
-    let mut col = column![text(line).size(13).color(t.muted)].spacing(4);
+    let link = link_line(&state.handles.server().link, now_secs());
+    let line = crate::online_license::status_line(now_secs());
+    if line.is_none() && link.is_none() {
+        return None;
+    }
+    let mut col = column![].spacing(4);
+    if let Some(line) = line {
+        col = col.push(text(line).size(13).color(t.muted));
+    }
+    if let Some((l, bad)) = link {
+        col = col.push(text(l).size(13).color(if bad { t.warning } else { t.muted }));
+    }
     for n in crate::online_license::notices() {
         col = col.push(text(n).size(13).color(t.warning));
     }
@@ -1100,6 +1145,10 @@ fn alert_banner(state: &MainState) -> Element<'_, Message> {
 fn server_banner(state: &MainState) -> Element<'_, Message> {
     let sv = state.handles.server();
     let mut col = column![].spacing(6);
+    // Only once a heartbeat has failed: the link says so itself, nothing to guess.
+    if let Some((line, true)) = link_line(&sv.link, now_secs()) {
+        col = col.push(container(text(format!("\u{26A0} {line}")).size(13)).padding(10).width(Length::Fill).style(container::rounded_box));
+    }
     let fresh: Vec<(u32, String)> = sv.messages.iter().filter(|(n, _)| *n > state.admin_dismissed).cloned().collect();
     if let Some(last) = fresh.last().map(|(n, _)| *n) {
         let mut msgs = column![].spacing(2).width(Length::Fill);
@@ -2989,4 +3038,21 @@ fn advanced_tab(state: &MainState, wide: bool) -> Element<'_, Message> {
     }
 
     column![grid2(card(processing), card(behavior), wide), card(shortcuts), card(diagnostics)].spacing(20).into()
+}
+
+#[cfg(test)]
+mod link_line_tests {
+    use super::link_line;
+    use crate::ipc::LinkWire;
+    use crate::server_link::conn::{CONNECTED, UNKNOWN, UNREACHABLE};
+
+    #[test]
+    fn the_agent_sees_whether_the_admin_server_is_reached_and_what_waits() {
+        let now = 1_000_000;
+        assert_eq!(link_line(&LinkWire { state: UNKNOWN, ..Default::default() }, now), None);
+        let (ok, bad) = link_line(&LinkWire { state: CONNECTED, last_ok: now, ..Default::default() }, now).unwrap();
+        assert!(!bad && ok.contains("connected") && ok.contains("nothing waiting"));
+        let (off, bad) = link_line(&LinkWire { state: UNREACHABLE, last_ok: now - 600, waiting: 3, why: "timed out".into() }, now).unwrap();
+        assert!(bad && off.contains("Not connected") && off.contains("10 min ago") && off.contains("3 items kept on this PC"), "{off}");
+    }
 }

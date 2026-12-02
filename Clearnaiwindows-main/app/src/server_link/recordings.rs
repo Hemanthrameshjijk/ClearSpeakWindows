@@ -163,15 +163,27 @@ pub fn over_cap(list: &mut [Pending], sizes: &[u64], cap_mb: u64) -> Vec<String>
     out
 }
 
-/// One round over the queue.
-fn round(client: &super::client::Client) {
+/// Calls whose recording or transcript still waits to be sent.
+pub fn waiting() -> usize {
+    let _g = LOCK.lock();
+    load().iter().filter(|p| !(p.rec_done && p.tx_done)).count()
+}
+
+/// Sends the finished calls now (before a sign-out).
+pub fn flush(client: &super::client::Client) {
+    round(client);
+}
+
+/// One round over the queue. False when the server could not be reached (try again later).
+fn round(client: &super::client::Client) -> bool {
     let mut list = {
         let _g = LOCK.lock();
         load()
     };
     if list.is_empty() {
-        return;
+        return true;
     }
+    let mut reached = true;
     let policy = super::policy::settings();
     let sizes: Vec<u64> = list.iter().map(|p| std::fs::metadata(&p.wav).map(|m| m.len()).unwrap_or(0)).collect();
     for path in over_cap(&mut list, &sizes, policy.recording_disk_mb) {
@@ -191,6 +203,7 @@ fn round(client: &super::client::Client) {
                 Err(e) if e.starts_with("recording missing") => p.rec_done = true,
                 Err(e) => {
                     crate::log_info!("[server] call recording not uploaded yet ({e})");
+                    reached = false;
                     break; // probably offline: try again next round
                 }
             }
@@ -201,6 +214,7 @@ fn round(client: &super::client::Client) {
                 Err(e) if e.starts_with("transcript missing") => p.tx_done = true,
                 Err(e) => {
                     crate::log_info!("[server] transcript not uploaded yet ({e})");
+                    reached = false;
                     break;
                 }
             }
@@ -216,17 +230,36 @@ fn round(client: &super::client::Client) {
     }
     now_list.retain(|p| !(p.rec_done && p.tx_done));
     save(&now_list);
+    reached
 }
 
-/// The uploader thread (engine): a round every minute.
+/// The uploader thread (engine): a round every minute; while the server cannot be reached, less often (up to every
+/// 15 min), and at once when the connection comes back (`conn::wake_gen`).
 pub fn spawn_uploader() {
-    let _ = std::thread::Builder::new().name("clearspeak-recordings".into()).spawn(|| loop {
-        std::thread::sleep(Duration::from_secs(60));
-        if !super::outbox::enabled() {
-            continue;
-        }
-        if let Some(client) = super::client::Client::load() {
-            round(&client);
+    let _ = std::thread::Builder::new().name("clearspeak-recordings".into()).spawn(|| {
+        let mut seen = super::conn::wake_gen();
+        let mut failures = 0u32;
+        let mut next = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if super::conn::woke(&mut seen) {
+                failures = 0;
+                next = std::time::Instant::now();
+            }
+            if std::time::Instant::now() < next || !super::outbox::enabled() {
+                continue;
+            }
+            let Some(client) = super::client::Client::load() else {
+                next = std::time::Instant::now() + Duration::from_secs(60);
+                continue;
+            };
+            if round(&client) {
+                failures = 0;
+                next = std::time::Instant::now() + Duration::from_secs(60);
+            } else {
+                next = std::time::Instant::now() + Duration::from_secs(super::enrol::retry_secs(failures).max(60));
+                failures += 1;
+            }
         }
     });
 }

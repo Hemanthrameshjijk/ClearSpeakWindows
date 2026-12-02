@@ -197,6 +197,22 @@ pub struct ServerWire {
     pub hide_preshift: bool,
     /// The policy requires a pre-shift check (`preshift: "required"`) and none has passed today: a banner asks for it.
     pub preshift_due: bool,
+    /// The connection to the Admin Server and what waits on this PC to be sent.
+    pub link: LinkWire,
+}
+
+/// How the link to the Admin Server is doing (`server_link::conn`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LinkWire {
+    /// `server_link::conn::UNKNOWN` (no server / signed out / not tried yet), `CONNECTED` or `UNREACHABLE`.
+    pub state: u8,
+    /// When the server last answered (Unix seconds; 0 = not since the engine started).
+    pub last_ok: u64,
+    /// Events, recordings and transcripts waiting on this PC to be sent.
+    pub waiting: u32,
+    /// Why the server cannot be reached, in a few words.
+    pub why: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

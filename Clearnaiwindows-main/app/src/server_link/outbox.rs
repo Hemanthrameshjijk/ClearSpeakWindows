@@ -238,14 +238,26 @@ fn upload_round(client: &super::client::Client, cap: usize) -> Result<(), super:
     Ok(())
 }
 
-/// The uploader thread (engine). Sends every 60 s, or sooner at 50 new events; waits longer while offline.
+/// Sends everything waiting now (before a sign-out).
+pub fn flush(client: &super::client::Client) -> Result<(), super::client::CallError> {
+    let cap = (super::policy::settings().outbox_mb.max(1) as usize).saturating_mul(1024 * 1024);
+    upload_round(client, cap)
+}
+
+/// The uploader thread (engine). Sends every 60 s, or sooner at 50 new events; waits longer while offline, and sends
+/// at once when the connection comes back (`conn::wake_gen`).
 pub fn spawn_uploader() {
     let _ = std::thread::Builder::new().name("clearspeak-outbox".into()).spawn(|| {
         let mut last = Instant::now();
         let mut failures = 0u32;
         let mut wait = UPLOAD_EVERY;
+        let mut seen = super::conn::wake_gen();
         loop {
             std::thread::sleep(Duration::from_secs(5));
+            if super::conn::woke(&mut seen) {
+                failures = 0;
+                wait = Duration::ZERO;
+            }
             let due = last.elapsed() >= wait || (failures == 0 && PENDING.load(Ordering::Relaxed) >= UPLOAD_AT);
             if !due || !enabled() {
                 continue;
