@@ -18,7 +18,8 @@
   <Package Name="ClearSpeak" Manufacturer="ClearSpeak" Version="$(var.Version)" ProductCode="$(var.ProductCode)" UpgradeCode="09A09C0F-B36C-48E5-B9FE-87AE322B44EA"
            Scope="perMachine" Compressed="yes" InstallerVersion="500" Language="1033">
     <SummaryInformation Description="ClearSpeak $(var.Version)" />
-    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of ClearSpeak is already installed." />
+    <!-- Downgrades (and the same version again) allowed: the admin may pin an older version to roll a PC back. -->
+    <MajorUpgrade AllowDowngrades="yes" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" MaximumUncompressedMediaSize="2000" />
 
     <Launch Condition="VersionNT64" Message="ClearSpeak needs 64-bit Windows 10 or 11." />
@@ -58,6 +59,20 @@
 
     <Feature Id="Main" Title="ClearSpeak" AllowAbsent="no">
       <Files Directory="INSTALLFOLDER" Include="$(var.Payload)\**" />
+
+      <!-- ClearSpeak Updater: installs the version the admin chose on the Admin Server, silently, as LocalSystem
+           (agents are not administrators). It only trusts releases signed by this PC's own Admin Server (the
+           address in HKLM, fetched over HTTPS); see app/src/updater.rs. -->
+      <Component Id="Updater" Directory="INSTALLFOLDER" Guid="E2B7C1D4-5A3F-4C8E-9B61-7D0A2F4E8C15">
+        <File Id="UpdaterExe" Source="$(var.Updater)" Name="clearspeak-updater.exe" KeyPath="yes" />
+        <ServiceInstall Id="UpdaterService" Name="ClearSpeakUpdater" DisplayName="ClearSpeak Updater"
+                        Description="Installs the ClearSpeak version your admin chose on the Admin Server."
+                        Type="ownProcess" Start="auto" Account="LocalSystem" ErrorControl="normal" Vital="yes">
+          <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart" ThirdFailureActionType="restart"
+                              RestartServiceDelayInSeconds="60" ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="UpdaterControl" Name="ClearSpeakUpdater" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
 
       <!-- The NSIS uninstaller run in place cannot delete itself. -->
       <Component Id="OldUninstaller" Directory="INSTALLFOLDER" Guid="B3F9A01C-39E5-4592-B2E6-F3F54CB95125">

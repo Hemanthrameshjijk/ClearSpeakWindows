@@ -90,6 +90,12 @@ pub struct UpdateInfo {
     pub size: u64,
     #[serde(default)]
     pub notes: String,
+    /// "msi" or "exe" (older servers: "exe").
+    #[serde(default)]
+    pub kind: String,
+    /// The release note signed by the server, for the SYSTEM updater (`crate::updater`).
+    #[serde(default)]
+    pub manifest: String,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
@@ -223,6 +229,9 @@ fn beat(client: &super::client::Client, state: &EngineState, frames_before: Opti
     let stalled = mic_stalled(state, frames_before);
     let word = state_word(state, stalled, super::live().preshift_due);
     let mut b = body(state, word, policy_ver, super::outbox::count(), license_exp());
+    if let Some(u) = super::update::report() {
+        b["update"] = u;
+    }
     // Why it is an error, shown under "Error" on the Admin Server's Live agents page.
     if let Some(p) = problem_text(state, stalled) {
         b["problem"] = json!(p);
@@ -273,6 +282,7 @@ fn beat(client: &super::client::Client, state: &EngineState, frames_before: Opti
     if let Some(u) = r.update {
         super::update::offer(client, u);
     }
+    super::update::tick(state.in_call);
     EVERY
 }
 

@@ -1,6 +1,8 @@
 //! Updates: when a heartbeat answer names a newer release for this PC's ring, the engine downloads it with a signed
-//! `GET /v2/agent/update/<version>` to a temporary file, checks its size and sha256, and the window offers
-//! "Update now", which starts the installer. Never installed silently.
+//! `GET /v2/agent/update/<version>`, checks its size and sha256, and then either hands it to the ClearSpeak Updater
+//! service (an MSI release on a PC installed with the MSI: installed silently when the agent is not on a call; see
+//! `crate::updater` for what the service checks) or the window offers "Update now". Each step is reported with the
+//! heartbeat, so the admin sees it on the Updates page.
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -47,12 +49,21 @@ pub fn check_file(path: &Path, size: u64, sha256: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn target(version: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("ClearSpeak-{version}-setup.exe"))
+/// Where a release is downloaded to: the updater's hand-off folder for an MSI the updater installs, else the temp
+/// folder (the agent starts it with "Update now").
+fn target(version: &str, silent: bool, kind: &str) -> Option<PathBuf> {
+    if silent {
+        return crate::updater::handoff_dir().map(|d| d.join(crate::updater::file_name(version)));
+    }
+    let ext = if kind == "msi" { "msi" } else { "exe" };
+    Some(std::env::temp_dir().join(format!("ClearSpeak-{version}-setup.{ext}")))
 }
 
-fn download(client: &super::client::Client, u: &super::heartbeat::UpdateInfo) -> Result<PathBuf, String> {
-    let path = target(&u.version);
+fn download(client: &super::client::Client, u: &super::heartbeat::UpdateInfo, silent: bool) -> Result<PathBuf, String> {
+    let path = target(&u.version, silent, &u.kind).ok_or("no folder for the download")?;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
     let part = path.with_extension("part");
     let mut f = std::fs::File::create(&part).map_err(|e| e.to_string())?;
     let code = client
@@ -73,13 +84,85 @@ fn download(client: &super::client::Client, u: &super::heartbeat::UpdateInfo) ->
     }
 }
 
-/// The heartbeat named `u`: fetch it in the background (once), then tell the window.
+/// Where this PC's update stands, reported with every heartbeat (the Admin Server's Updates page shows it).
+#[derive(Debug, Clone, PartialEq)]
+enum Stage {
+    Downloading,
+    /// Downloaded and checked; handed to the updater as soon as the agent is not on a call.
+    Ready { manifest: String },
+    /// Handed to the updater at this time (Unix seconds).
+    Installing { since: u64 },
+    /// The agent is asked ("Update now"): an .exe release, or a PC without the updater service.
+    Manual,
+    Failed(String),
+}
+
+static STAGE: Mutex<Option<(String, Stage)>> = Mutex::new(None);
+
+fn set_stage(version: &str, st: Stage) {
+    if let Ok(mut s) = STAGE.lock() {
+        *s = Some((version.to_string(), st));
+    }
+}
+
+/// The heartbeat's `update` field: `{state, version, error}` while an update is under way or failed.
+pub fn report() -> Option<serde_json::Value> {
+    let (version, st) = STAGE.lock().ok()?.clone()?;
+    if version == crate::online_license::APP_VERSION {
+        return None; // done: the new version is running
+    }
+    let (state, error) = match st {
+        Stage::Downloading => ("downloading", String::new()),
+        Stage::Ready { .. } => ("ready", String::new()),
+        Stage::Installing { .. } => ("installing", String::new()),
+        Stage::Manual => ("manual", String::new()),
+        Stage::Failed(e) => ("failed", e),
+    };
+    Some(serde_json::json!({"state": state, "version": version, "error": error}))
+}
+
+/// Called after every heartbeat: hands a ready release to the updater when the agent is not on a call, and picks up
+/// how the install went.
+pub fn tick(in_call: bool) {
+    let Some((version, st)) = STAGE.lock().ok().and_then(|s| s.clone()) else { return };
+    match st {
+        Stage::Ready { manifest } if !in_call && !crate::updater::request_pending() => match crate::updater::request(&version, &manifest) {
+            Ok(()) => {
+                crate::log_info!("[server] ClearSpeak {version} handed to the updater (no call now)");
+                set_stage(&version, Stage::Installing { since: super::now_secs() });
+            }
+            Err(e) => set_stage(&version, Stage::Failed(format!("could not hand the update over: {e}"))),
+        },
+        Stage::Installing { since } => {
+            if let Some(o) = crate::updater::last_outcome().filter(|o| o.version == version && o.at + 5 >= since) {
+                if !o.ok {
+                    crate::log_info!("[server] ClearSpeak {version} was not installed: {}", o.error);
+                    set_stage(&version, Stage::Failed(o.error));
+                    if let Ok(mut t) = TRYING.lock() {
+                        *t = Some((version.clone(), Instant::now(), false)); // try again in an hour
+                    }
+                }
+                // ok: the MSI closed this engine; the new one reports its own version.
+            } else if super::now_secs() > since + 15 * 60 && !crate::updater::request_pending() {
+                set_stage(&version, Stage::Failed("the updater did not report back (is the ClearSpeak Updater service running?)".into()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The heartbeat named `u`: fetch it in the background (once), then hand it to the updater (MSI with the updater
+/// service installed) or offer it to the agent.
 pub fn offer(client: &super::client::Client, u: super::heartbeat::UpdateInfo) {
     let _ = client;
-    if !valid_version(&u.version) || !license::online::older_than(crate::online_license::APP_VERSION, &u.version) || u.size == 0 || u.size > MAX_SIZE {
+    // Any version but the running one: the admin may pin an older one to roll back.
+    if !valid_version(&u.version) || u.version == crate::online_license::APP_VERSION || u.size == 0 || u.size > MAX_SIZE {
         return;
     }
-    if super::live().update.is_some_and(|w| w.version == u.version) {
+    let busy_with_it = STAGE.lock().ok().and_then(|s| s.clone()).is_some_and(|(v, st)| {
+        v == u.version && matches!(st, Stage::Downloading | Stage::Ready { .. } | Stage::Installing { .. } | Stage::Manual)
+    });
+    if busy_with_it {
         return;
     }
     {
@@ -91,21 +174,31 @@ pub fn offer(client: &super::client::Client, u: super::heartbeat::UpdateInfo) {
         }
         *t = Some((u.version.clone(), Instant::now(), true));
     }
+    let silent = u.kind == "msi" && !u.manifest.is_empty() && crate::updater::present();
+    set_stage(&u.version, Stage::Downloading);
     let _ = std::thread::Builder::new().name("clearspeak-update".into()).spawn(move || {
         let Some(client) = super::client::Client::load() else { return };
         crate::log_info!("[server] downloading ClearSpeak {}", u.version);
-        let r = download(&client, &u);
+        let r = download(&client, &u, silent);
         if let Ok(mut t) = TRYING.lock() {
             *t = Some((u.version.clone(), Instant::now(), false));
         }
         match r {
+            Ok(_) if silent => {
+                crate::log_info!("[server] ClearSpeak {} downloaded and checked; installing when no call is on", u.version);
+                set_stage(&u.version, Stage::Ready { manifest: u.manifest.clone() });
+            }
             Ok(path) => {
                 crate::log_info!("[server] ClearSpeak {} downloaded and checked; offering the update", u.version);
+                set_stage(&u.version, Stage::Manual);
                 super::update_live(|l| {
                     l.update = Some(crate::ipc::UpdateWire { version: u.version.clone(), notes: u.notes.clone(), path: path.to_string_lossy().into_owned() })
                 });
             }
-            Err(e) => crate::log_info!("[server] update {} not downloaded ({e}); trying again in an hour", u.version),
+            Err(e) => {
+                crate::log_info!("[server] update {} not downloaded ({e}); trying again in an hour", u.version);
+                set_stage(&u.version, Stage::Failed(format!("download failed: {e}")));
+            }
         }
     });
 }
@@ -116,7 +209,7 @@ pub fn launch(path: &str) -> Result<(), String> {
     let in_temp = p.parent().is_some_and(|d| d == std::env::temp_dir().as_path());
     let name_ok = p.file_name().is_some_and(|n| {
         let n = n.to_string_lossy();
-        n.starts_with("ClearSpeak-") && n.ends_with("-setup.exe")
+        n.starts_with("ClearSpeak-") && (n.ends_with("-setup.exe") || n.ends_with("-setup.msi"))
     });
     if !in_temp || !name_ok || !p.is_file() {
         return Err("the downloaded update is not there any more".into());

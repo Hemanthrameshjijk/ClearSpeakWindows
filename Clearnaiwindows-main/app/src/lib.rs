@@ -42,6 +42,7 @@ pub mod sysutil;
 pub mod tray;
 pub mod transcript_files;
 pub mod ui_logic;
+pub mod updater;
 pub mod vicidial;
 pub mod vicidial_screen;
 pub mod voice_test;

@@ -41,6 +41,12 @@ fn tidy(mut c: AgentConfig) -> AgentConfig {
     c
 }
 
+/// The Admin Server address IT set for this PC in `HKLM\SOFTWARE\Policies\ClearSpeak` (users cannot change it): the
+/// only one the SYSTEM updater trusts. `agent.json` in ProgramData does not count, as users can create it.
+pub fn registry_server_url() -> Option<String> {
+    from_registry().map(|c| c.server_url)
+}
+
 /// `HKLM\SOFTWARE\Policies\ClearSpeak`, tidied the same way. `None` without a `ServerUrl`.
 fn from_registry() -> Option<AgentConfig> {
     let c = tidy(AgentConfig {
