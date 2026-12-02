@@ -1,26 +1,22 @@
-//! Real-time accent conversion (Indian -> American English) with ONNX Runtime: a Rust port of the reference
-//! engine in github.com/KarthikGavini/Accent-Converter (code/engine.py + dsp.py). The math is ported 1:1 and
-//! verified against fixtures produced by the reference (see `tests/golden.rs`, `tools/make_golden.py`).
+//! Real-time accent conversion (Indian -> American English) with ONNX Runtime, using the acc_conv engine
+//! ([`accconv`], a Rust port of the reference `standalone_ac` Python package, checked against its fixtures in
+//! `tests/golden_accconv.rs`).
 //!
-//! Signal path of [`AccentStream`]:  16 kHz mono -> [`logmel::StreamingLogMel`] -> [`converter::StreamingConverterV5`]
-//! -> [`vocoder::CausalStreamer`] -> 24 kHz mono. Ten fixed American voices, or "My voice" ([`own_speaker`]).
+//! Signal path of [`AccentStream`]: 16 kHz mono -> [`accconv::AccConv`] (20 ms hops: content encoder + live voice
+//! code -> generator) -> 16 kHz mono. The output keeps the speaker's OWN voice; only the pronunciation changes, so
+//! there is no voice to choose. The voice constants below stay only so saved settings and older screens still parse.
 
+pub mod accconv;
 pub mod causal_resampler;
-pub mod converter;
-pub mod logmel;
 pub mod npz;
 pub mod ort_util;
 pub mod pipeline;
 pub mod resample;
-pub mod vocoder;
 
-use converter::StreamingConverterV5;
-use logmel::{LogMel, StreamingLogMel};
 use npz::Npz;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use vocoder::CausalStreamer;
 
 /// Voice index `i + 1` is `VOICE_NAMES[i]` (the key in `american_voices.npz`). Saved settings store the index, so
 /// new voices are only ever added at the end: 1-3 male 1-3, 4-6 female 1-3, 7-8 male 4-5, 9-10 female 4-5.
@@ -55,17 +51,9 @@ pub const VOICE_CHOICES: [&str; 10] = [
 pub const MALE_VOICES: [u8; 5] = [1, 2, 3, 7, 8];
 pub const FEMALE_VOICES: [u8; 5] = [4, 5, 6, 9, 10];
 
-/// Files that make up the model bundle (what `setup.rs` ships / compares). ECAPA and RNNoise are not needed.
-pub const BUNDLE_FILES: [&str; 8] = [
-    "catalog.json",
-    "features.npz",
-    "american_voices.npz",
-    "converter_best_v6dmel.npz",
-    "converter_best_v6dmel.onnx",
-    "converter_best_v6dmel.dec.onnx",
-    "vocoder_causal_hifigan_best.npz",
-    "vocoder_causal_hifigan_best.onnx",
-];
+/// Files that make up the model bundle, relative to `app_models` (what `setup.rs` ships / compares): the acc_conv
+/// `outbound` model folder, `bvc/` included.
+pub const BUNDLE_FILES: [&str; 7] = accconv::MODEL_FILES;
 
 /// "My voice": how much of the agent's own fingerprint goes into the speaker vector; the rest is the nearest of the
 /// trained American voices. Own-voice test (24 Nov, 3 speakers, ECAPA similarity of the output to the speaker): for
@@ -116,108 +104,68 @@ pub fn init_runtime(dll: &Path) -> Result<(), String> {
     ort_util::init_ort(dll)
 }
 
-/// One step of the stream, stage by stage (used by the golden tests; `audio` still contains the vocoder lag).
-pub struct StepOut {
-    pub mel_in: Vec<f32>,
-    pub mel_out: Vec<f32>,
-    pub audio: Vec<f32>,
-}
-
+/// The accent engine as the app drives it: any number of 16 kHz samples in, the same number out once a full 20 ms
+/// hop is available (the rest waits for the next push).
 pub struct AccentStream {
-    spec: StreamingLogMel,
-    conv: StreamingConverterV5,
-    voc: CausalStreamer,
-    voices: BTreeMap<String, Vec<f32>>,
-    /// Vocoder-lag samples still to drop from the start of the stream.
-    lag_left: usize,
+    engine: accconv::AccConv,
+    pending: Vec<f32>,
 }
 
 impl AccentStream {
-    pub fn load(models: &Path, threads: usize, voice: &str) -> Result<Self, String> {
-        let cat: serde_json::Value = serde_json::from_slice(&std::fs::read(models.join("catalog.json")).map_err(|e| format!("catalog.json: {e}"))?)
-            .map_err(|e| format!("catalog.json: {e}"))?;
-        let s = |v: &serde_json::Value, k: &str| -> Result<String, String> {
-            v.get(k).and_then(|x| x.as_str()).map(str::to_string).ok_or_else(|| format!("catalog.json: '{k}' missing"))
-        };
-        let conv_entry = cat["converters"].get(0).ok_or("catalog.json: no converters")?;
-        let mel = LogMel::from_npz(&Npz::open(&models.join(s(&cat, "features")?))?)?;
-        let vz = Npz::open(&models.join("american_voices.npz"))?;
-        let mut voices = BTreeMap::new();
-        for name in VOICE_NAMES {
-            voices.insert(name.to_string(), vz.f32s(name)?);
-        }
-        let spk = voices.get(voice).ok_or_else(|| format!("unknown voice '{voice}'"))?.clone();
-        let conv = StreamingConverterV5::load(models, &s(conv_entry, "npz")?, &s(conv_entry, "onnx")?, threads, &spk)?;
-        let voc = CausalStreamer::load(models, &s(&cat["vocoder"], "npz")?, &s(&cat["vocoder"], "onnx")?, threads)?;
-        let lag_left = voc.lag();
-        Ok(Self { spec: StreamingLogMel::new(mel), conv, voc, voices, lag_left })
+    /// `voice` is ignored: the engine always speaks with the speaker's own voice.
+    pub fn load(models: &Path, threads: usize, _voice: &str) -> Result<Self, String> {
+        Ok(Self { engine: accconv::AccConv::load(models, threads)?, pending: Vec::with_capacity(4 * accconv::HOP) })
     }
 
-    pub fn set_voice(&mut self, voice: &str) -> Result<(), String> {
-        let spk = self.voices.get(voice).ok_or_else(|| format!("unknown voice '{voice}'"))?;
-        self.conv.set_voice(spk);
+    /// Kept for the app's voice plumbing; there is no voice to set.
+    pub fn set_voice(&mut self, _voice: &str) -> Result<(), String> {
         Ok(())
     }
 
-    /// "My voice": the converter speaks with `own` (a recorded ECAPA fingerprint) blended with the nearest trained
-    /// voice, see [`own_speaker`]. Costs nothing per frame; only the speaker vector changes.
-    pub fn set_own_voice(&mut self, own: &[f32]) -> Result<(), String> {
-        let spk = own_speaker(own, &self.voices, OWN_VOICE_SHARE)?;
-        self.conv.set_voice(&spk);
+    /// Kept for the app's "My voice" plumbing; the engine already keeps the speaker's own voice.
+    pub fn set_own_voice(&mut self, _own: &[f32]) -> Result<(), String> {
         Ok(())
     }
 
     pub fn reset(&mut self) {
-        self.spec.reset();
-        self.conv.reset();
-        self.voc.reset();
-        self.lag_left = self.voc.lag();
+        self.pending.clear();
+        if let Err(e) = self.engine.reset() {
+            eprintln!("accent reset failed: {e}");
+        }
     }
 
-    /// Algorithmic delay of the model chain in ms (converter look-ahead + vocoder look-ahead), excluding the
-    /// 25 ms mel window reach and any compute / buffering time.
+    /// Delay of the model chain in ms (the converter's own ~200 ms), excluding pushes, resamplers and buffers.
     pub fn algorithmic_latency_ms(&self) -> f32 {
-        self.conv.latency_ms() + (self.voc.lag() as f32 / 24.0)
+        accconv::MODEL_DELAY_MS
     }
 
-    /// 16 kHz samples in, stage outputs out. `audio` is the raw vocoder output (lag not dropped).
-    pub fn push_stages(&mut self, x16: &[f32]) -> Result<StepOut, String> {
-        let mel_in = self.spec.push(x16);
-        let mel_out = self.conv.push(&mel_in)?;
-        let audio = self.voc.push(&mel_out)?;
-        Ok(StepOut { mel_in, mel_out, audio })
-    }
-
-    pub fn flush_stages(&mut self) -> Result<StepOut, String> {
-        let mel_in = self.spec.flush();
-        let mut mel_out_all = self.conv.push(&mel_in)?;
-        mel_out_all.extend(self.conv.flush()?);
-        let mut audio = self.voc.push(&mel_out_all)?;
-        audio.extend(self.voc.flush()?);
-        Ok(StepOut { mel_in, mel_out: mel_out_all, audio })
-    }
-
-    fn drop_lag(&mut self, mut audio: Vec<f32>) -> Vec<f32> {
-        let d = self.lag_left.min(audio.len());
-        self.lag_left -= d;
-        audio.drain(..d);
-        audio
-    }
-
-    /// 16 kHz in -> 24 kHz audio ready to play (the first `lag` samples of junk are removed).
+    /// 16 kHz in -> 16 kHz out, whole hops only (a partial hop waits for the next push).
     pub fn push(&mut self, x16: &[f32]) -> Result<Vec<f32>, String> {
-        let a = self.push_stages(x16)?.audio;
-        Ok(self.drop_lag(a))
+        self.pending.extend_from_slice(x16);
+        let hops = self.pending.len() / accconv::HOP;
+        let mut out = Vec::with_capacity(hops * accconv::HOP);
+        for i in 0..hops {
+            out.extend(self.engine.stream_hop(&self.pending[i * accconv::HOP..(i + 1) * accconv::HOP])?);
+        }
+        self.pending.drain(..hops * accconv::HOP);
+        Ok(out)
     }
 
+    /// Pads the last partial hop with silence and converts it.
     pub fn flush(&mut self) -> Result<Vec<f32>, String> {
-        let a = self.flush_stages()?.audio;
-        Ok(self.drop_lag(a))
+        if self.pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = self.pending.len();
+        self.pending.resize(accconv::HOP, 0.0);
+        let mut out = self.push(&[])?;
+        out.truncate(n);
+        Ok(out)
     }
 
-    /// Time spent inside ONNX Runtime (converter, vocoder) since the last call.
+    /// Time spent (noise reference + content + voice + DSP, generator) since the last call.
     pub fn take_busy(&mut self) -> (Duration, Duration) {
-        (self.conv.take_busy(), self.voc.take_busy())
+        self.engine.take_busy()
     }
 }
 

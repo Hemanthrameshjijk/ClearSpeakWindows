@@ -434,6 +434,9 @@ pub fn load() -> Settings {
     if !crate::ui_logic::VOICE_AUTO_OFFERED {
         s.accent_voice_auto = false;
     }
+    if !crate::ui_logic::VOICE_CHOICE_OFFERED {
+        s.accent_own_voice = false;
+    }
     s
 }
 

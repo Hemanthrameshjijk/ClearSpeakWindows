@@ -1,89 +1,82 @@
-# Accent conversion (Indian -> American English)
+# Accent conversion (Indian -> American English), acc_conv engine
 
-Crate `crates/accent-onnx`, a Rust port of the reference engine in github.com/KarthikGavini/Accent-Converter
-(`code/engine.py`, `code/dsp.py`), model `best_v6dmel` + causal HiFi-GAN, fixed American voices only.
+Crate `crates/accent-onnx`, module `accconv`: a Rust port of the acc_conv reference engine (`standalone_ac`, Python),
+checked stage by stage against fixtures it produced. **The output keeps the agent's own voice**; only the
+pronunciation changes. There is no voice to choose: the Accent voice list, Auto voice (male / female detection) and
+My voice are not in this build (`ui_logic::VOICE_AUTO_OFFERED` / `VOICE_CHOICE_OFFERED` are `false`).
+
+The previous engine (`best_v6dmel` converter + causal HiFi-GAN, ten American voices) is kept on the branch
+`release/accent-v6dmel-2026-12-02`.
+
+## How it converts
+
+```
+320-sample hop (20 ms, 16 kHz) ─┬─► 80-mel ─► mel2ppg (16 Conformers) ─► 144 "which sound" values ─┐
+                                └─► noise reference (bvc) ─► 160-mel ^0.66 ─► wav2emb ─► 70 voice ───┤ (every 2nd hop)
+                                                                                                     ▼
+                                       ppg2wav [144 | 70] ─► 320 samples ─► energy transfer ─► out
+```
+
+- `mel2ppg` keeps WHICH speech sound was made and drops HOW it was pronounced; `ppg2wav` was trained only on
+  target-accent speech, so it says every sound the American way. The voice code (`wav2emb`) is measured live from
+  the speaker, so the voice stays theirs. One hop in gives one hop out: rhythm and stress are not changed.
+- The noise reference only guides the voice code, the freeze gate and the loudness; the content path hears the
+  audio the app gives it, which is already BVC-cleaned (Accent sits after BVC in the mic chain).
+- Freeze gate: after 15 hops (300 ms) below about -62 dBFS the networks are skipped and silence is output.
 
 ## Where it sits
 
 ```
-mic -> voice gate -> BVC (Hush/...) -> ACCENT -> auto-gain -> studio
+mic -> echo cancel -> boost -> BVC (Hush/...) -> ACCENT -> auto-gain -> studio -> limiter -> virtual mic
 ```
 
-Accent only runs on the BVC-on path (the BVC-off path would feed it RNNoise-processed audio, which it must not get).
-The GUI says "waiting - turn BVC on" in that case. Off = one atomic load, frame untouched (bit-exact, tested).
-
-The model never runs on the 10 ms mic thread: the stage pushes 480-sample frames into a ring, a worker thread does
-48k->16k (`CausalDownsampler3x`) -> input leveler -> log-mel -> converter -> vocoder -> 24k->48k
-(`CausalUpsampler2x`, same recipe as the existing 3x one) and the mic thread pulls 480 samples per frame through a
-60 ms jitter buffer. No allocation on the mic path.
-
-Safety net: output ring empty, or worker RTF > 0.9 for 2 s -> 20 ms crossfade to the BVC-only signal, engine keeps
-running, GUI shows "Accent paused - CPU too slow"; it returns after RTF < 0.75 for 3 s and the jitter buffer refills.
+The model never runs on the 10 ms mic thread: the stage pushes frames into a ring, a worker thread does
+48k->16k (`CausalDownsampler3x`) -> input leveler -> `AccentStream` (acc_conv, 20 ms pushes) -> 16k->48k
+(`CausalUpsampler3x`), and the mic thread pulls 480 samples per frame through a jitter buffer (80 ms to start, grows
+after an underrun). Safety net unchanged: worker RTF > 0.97 for 5 s or a stall -> crossfade to the BVC-only signal,
+"Accent paused - CPU too slow"; back once RTF < 0.90 for 3 s.
 
 ## Verification
 
-Golden fixtures come from the reference engine (`tools/make_golden.py`, 5 s clip, voice `american_male_1`).
-`cargo test -p accent-onnx --release` (needs `ACCENT_MODELS_DIR`; skips with a message without the bundle):
+`cargo test -p accent-onnx --release` with `ACCENT_MODELS_DIR` pointing at the model folder (tests skip without it).
 
-| check | max abs diff |
-|---|---|
-| input log-mel, 50 ms and 200 ms pushes | 0 |
-| converter mel, 50 ms / 200 ms pushes | 3.6e-6 / 4.1e-6 |
-| 24 kHz audio, 200 ms pushes | 5.9e-5 (RMS 1.5e-6) |
-| 24 kHz audio, 50 ms pushes | 1.1e-4 (RMS 1.7e-6) |
-| Rust 50 ms vs Rust 200 ms pushes: mel / audio | 3.5e-6 / 1.2e-4 |
+`tests/golden_accconv.rs` runs the 5 s speech clip (`tests/golden/input16.f32`) hop by hop and compares every
+stage with the Python reference (`tools/make_golden_accconv.py`, ONNX Runtime 1.27), measured 2 Dec 2026:
 
-The audio peak difference is float noise through the vocoder between the reference's ORT 1.30 and the shipped ORT 1.19
-DLL (the reference itself differs by 6.5e-5 between its own 50 and 200 ms runs); the converter mel agreeing to ~4e-6
-shows the port is exact. Per-push frame counts match the reference exactly.
+| stage | max abs diff | RMS diff / signal RMS |
+|---|---|---|
+| noise reference | 7.0e-7 | 1.7e-6 |
+| 80-mel frames | 3.5e-5 | 2.1e-7 |
+| content (144) | 1.3e-3 | 1.4e-4 |
+| voice code (70) | 3.5e-3 | 1.6e-4 |
+| generator | 3.4e-3 | 1.6e-3 |
+| final output | 6.2e-3 | 2.2e-3 (-53 dB) |
 
-## Benchmarks (this PC: 12 logical cores, release build)
+For scale: the Python reference itself, run on the shipped ONNX Runtime 1.19.2 instead of 1.27, differs from its
+1.27 output by RMS 8.5e-5 (signal RMS 0.056); the Rust port differs by 1.25e-4.
 
-Real-time factor = compute time / audio time (lower is better; must stay < 1, the safety net trips at 0.9).
-`cargo run --release -p clearspeak-app --example accent_bench -- rtf`
+## Speed and delay (this PC: i7-10850H, 12 logical cores, release build)
 
-| ORT threads | push | converter RTF | vocoder RTF | total RTF (incl. mel) | p95 per push (ms) |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 50 ms | 0.440 | 0.605 | **1.048** | 58.1 |
-| 1 | 100 ms | 0.238 | 0.554 | 0.795 | 91.3 |
-| 1 | 200 ms | 0.164 | 0.569 | 0.736 | 170.1 |
-| 2 | 50 ms | 0.370 | 0.421 | 0.795 | 43.1 |
-| 2 | 100 ms | 0.201 | 0.360 | 0.564 | 64.4 |
-| 2 | 200 ms | 0.118 | 0.324 | 0.444 | 93.6 |
-| 4 | 50 ms | 0.349 | 0.341 | 0.694 | 38.5 |
-| 4 | 100 ms | 0.186 | 0.261 | 0.450 | 49.9 |
-| 4 | 200 ms | 0.109 | 0.235 | 0.347 | 81.1 |
+`tests/pipeline.rs` (whole `AccentStage` + worker fed 10 ms frames at wall-clock pace, 6.5 s):
 
-Live chain, 50 ms pushes, Hush BVC + Accent + AutoGain fed at wall-clock pace for 20 s
-(`accent_bench -- live "" <threads> 20`):
+| ORT threads | worker RTF | underruns | added delay |
+|---:|---:|---:|---|
+| 1 | 0.48 | 0 | ~320 ms (converter ~200 + pipeline 110-120 measured) |
+| 2 | 0.46 | 0 | same |
 
-| ORT threads | worker RTF | process CPU (one core = 100%) | of this PC | mic-thread p99 / max per 10 ms frame | underruns | added delay (measured) |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | > 0.9 -> paused | 109% | 9.1% | 2.4 / 4.5 ms | 59 (safety net engaged) | n/a (BVC-only output) |
-| 2 | 0.78 | 142% | 11.8% | 2.2 / 3.3 ms | 1 | 300 ms |
-| 4 | 0.70 | 182% | 15.1% | 2.5 / 4.7 ms | 0 | 297 ms |
-
-The BVC-only mic-thread p50 is 0.92-0.98 ms, so Accent adds ~0.2 ms to the 10 ms thread.
-Measured delay = envelope cross-correlation of the output against the input, minus the BVC-only delay (10 ms);
-the GUI status shows a slightly pessimistic estimate (~345 ms). Delay budget: converter 162.5 ms + vocoder 25 ms +
-mel window 25 ms + 25 ms average push wait + compute + 60 ms jitter buffer.
-
-**Reading**: with 50 ms pushes, 1 thread cannot keep up on this machine; 2 threads is marginal (RTF 0.78-0.80 against a
-0.9 trip point); 4 threads is comfortable. Default is 2 threads / 50 ms; 100 ms pushes at 2 threads (RTF 0.56) buy a lot of
-headroom for +25 ms delay. Neither knob is exposed in the GUI yet.
+So the default is 1 thread (`accent_threads_for_cores`); the CPU-limit setting can ask for more. The previous engine
+needed 2 threads and added ~530 ms.
 
 ## Packaging
 
-The bundle is ~270 MB (fp32 ONNX), too big to commit (GitHub 100 MB file limit) or sensibly `include_bytes!`. It ships as
-`app_models/` next to the exe (`app/installer.nsi` installs it; during development put it in `app/assets/app_models/` or set
-`ACCENT_MODELS_SRC`). On the first time a voice is selected the worker calls `setup::ensure_accent_models`, which installs
-into `%LOCALAPPDATA%\ClearSpeak\app_models`, comparing FULL file contents (streaming) and copying only files that differ.
-Needed files: `accent_onnx::BUNDLE_FILES` (8 files; `ecapa.onnx`/`librnnoise.dylib` are not used). `app_models/` is gitignored.
+The bundle is the acc_conv `outbound` model folder (~92 MB, 7 files with `bvc/`), listed in
+`accent_onnx::BUNDLE_FILES`. It ships as `app_models/` next to the exe (`app/installer.nsi`,
+`app/installer/build-msi.ps1`; put the files in `app/assets/app_models/` first, it is git-ignored) and is copied to
+`%LOCALAPPDATA%\ClearSpeak\app_models` the first time Accent is switched on. ONNX Runtime stays at the shipped 1.19.2
+(it loads these `.ort` files).
 
 ## Not done
 
-- Own-voice embedding (ECAPA) and fine-tuning; only the six fixed American voices.
-- Accent while BVC is off.
-- GUI controls for ORT threads / push size / jitter buffer.
-- Worker thread runs at normal priority (no MMCSS), which matters most under heavy CPU load.
-- Models are loaded lazily on first use (~1 s here), not at launch.
+- Rhythm / stress conversion (needs seconds of look-ahead).
+- 24 kHz output (the models are 16 kHz).
+- Licence and origin of the acc_conv model files must be confirmed before this build is shipped to customers.

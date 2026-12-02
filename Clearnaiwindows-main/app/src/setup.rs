@@ -611,6 +611,8 @@ mod tests {
     fn fake_bundle(dir: &Path, fill: u8) {
         std::fs::create_dir_all(dir).unwrap();
         for (i, f) in accent_onnx::BUNDLE_FILES.iter().enumerate() {
+            // The bundle has a subfolder (bvc/).
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
             std::fs::write(dir.join(f), vec![fill.wrapping_add(i as u8); 3_000_000 + i]).unwrap();
         }
     }
@@ -640,8 +642,9 @@ mod tests {
 
         // No shipped copy, but a complete installed one: usable as is.
         assert_eq!(ensure_accent_models(None, &dst).unwrap(), AccentBundleState::AlreadyPresent);
-        std::fs::remove_file(dst.join("catalog.json")).unwrap();
-        assert!(ensure_accent_models(None, &dst).unwrap_err().to_string().contains("catalog.json"));
+        let gone = accent_onnx::BUNDLE_FILES[6]; // bvc/bvc_wb_inbound_7M_cmpr_2.ort: a file in the subfolder
+        std::fs::remove_file(dst.join(gone)).unwrap();
+        assert!(ensure_accent_models(None, &dst).unwrap_err().to_string().contains(gone));
         std::fs::remove_dir_all(&root).ok();
     }
 

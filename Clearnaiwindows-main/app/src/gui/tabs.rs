@@ -1449,7 +1449,7 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
             // What the accent stage is really doing: grey line when off, then green converting, amber starting, red problem.
             let accent = h.accent.status();
             let (accent_desc, accent_color) = if !state.settings.accent_on {
-                ("Indian \u{2192} American \u{00B7} adds ~0.5 s delay".to_string(), amber_text(dark))
+                ("Indian \u{2192} American \u{00B7} keeps your own voice \u{00B7} adds ~0.3 s delay".to_string(), amber_text(dark))
             } else {
                 let color = match accent.state {
                     accent_onnx::pipeline::AccentState::Active => t.success,
@@ -1460,7 +1460,6 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
                 (accent.line(), color)
             };
 
-            let voice_label = crate::ui_logic::voice_pick_label(&state.settings);
             let selected_profile = ui_logic::active_profile(&state.settings.profile, &mic_snapshot(state));
             let profile_row = row![
                 glyph_icon(icons::USER, 15.0, t.muted),
@@ -1515,42 +1514,6 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
                         switch_row("Convert my accent", accent_desc, accent_color, state.settings.accent_on, Message::ToggleAccent)
                     } else {
                         locked_row(state, "Convert my accent")
-                    },
-                    {
-                        // "Auto voice" is its own switch; while it is on the voice list is hidden. Switching it on
-                        // again listens to the voice from scratch.
-                        let mut c = column![].spacing(14);
-                        if crate::ui_logic::VOICE_AUTO_OFFERED {
-                            let va = &h.voice_auto;
-                            let note = crate::ui_logic::voice_auto_note(
-                                &state.settings,
-                                va.state.load(std::sync::atomic::Ordering::Relaxed),
-                                va.gender(),
-                                va.confirmed.load(std::sync::atomic::Ordering::Relaxed),
-                                crate::ui_logic::my_voice_in_use(&state.settings, va.own_ready.load(std::sync::atomic::Ordering::Relaxed)),
-                            )
-                            .unwrap_or_else(|| "Picks a male or female voice to match the speaker".to_string());
-                            c = c.push(switch_row("Auto voice", note, t.muted, state.settings.accent_voice_auto, Message::ToggleVoiceAuto));
-                            if let Some(r) = detected_voice_row(state) {
-                                c = c.push(r);
-                            }
-                        }
-                        c = c.push(my_voice_rows(state));
-                        if crate::ui_logic::voice_picker_shown(&state.settings) {
-                            c = c.push(
-                                row![
-                                    text("Accent voice").size(13).color(t.muted),
-                                    container(text("")).width(Length::Fill),
-                                    pick_list(&crate::ui_logic::VOICE_PICKS[..], Some(voice_label), Message::SelectAccentVoice)
-                                        .width(Length::Fixed(170.0))
-                                        .padding([7, 10])
-                                        .text_size(13)
-                                        .style(style::select),
-                                ]
-                                .align_y(iced::Alignment::Center),
-                            );
-                        }
-                        c
                     },
                 ]
                 .spacing(14)
@@ -2076,191 +2039,7 @@ fn bvc_note(state: &MainState, technical: bool) -> Option<Element<'_, Message>> 
     }
 }
 
-/// "Detected voice: Male → American male 1" under the Auto switch (green once this session's speech decided it).
-fn detected_voice_row<'a>(state: &MainState) -> Option<Element<'a, Message>> {
-    let t = style::tokens_for(state.settings.theme_dark);
-    let va = &state.handles.voice_auto;
-    let (value, decided) = crate::ui_logic::voice_auto_detected(
-        &state.settings,
-        va.state.load(std::sync::atomic::Ordering::Relaxed),
-        va.gender(),
-        va.confirmed.load(std::sync::atomic::Ordering::Relaxed),
-        crate::ui_logic::my_voice_in_use(&state.settings, va.own_ready.load(std::sync::atomic::Ordering::Relaxed)),
-    )?;
-    Some(
-        row![
-            text("Detected voice").size(13).color(t.muted),
-            container(text("")).width(Length::Fill),
-            text(value).size(13).color(if decided { t.success } else { t.warning }),
-            btn(text("Re-detect").size(12).font(bold()).color(t.primary)).padding([4, 6]).on_press(Message::RedetectVoice).style(style::text_button),
-        ]
-        .spacing(12)
-        .align_y(iced::Alignment::Center)
-        .into(),
-    )
-}
-
-/// "My voice": the switch and a button that opens the recorder; while the recorder is open, its panel instead
-/// (record ~15 s like the pre-shift check, hear yourself with the accent, then use it).
-fn my_voice_rows(state: &MainState) -> Element<'static, Message> {
-    if state.my_voice.open {
-        return container(my_voice_panel(state)).padding(12).width(Length::Fill).style(style::soft_box).into();
-    }
-    let t = style::tokens_for(state.settings.theme_dark);
-    let ready = state.handles.voice_auto.own_ready.load(std::sync::atomic::Ordering::Relaxed);
-    let note = crate::ui_logic::my_voice_note(&state.settings, ready);
-    column![
-        row![
-            column![text("My voice").size(15), text(note).size(12).color(t.muted)].spacing(3).width(Length::Fill),
-            toggler(state.settings.accent_own_voice && ready).on_toggle(Message::ToggleOwnVoice).size(24).style(style::toggle),
-        ]
-        .spacing(12)
-        .align_y(iced::Alignment::Center),
-        row![
-            text("Record once, hear it with the accent, then use it").size(12).color(t.muted),
-            container(text("")).width(Length::Fill),
-            btn(text(crate::ui_logic::my_voice_button(ready)).size(12).font(bold()).color(t.primary))
-                .padding([4, 6])
-                .on_press(Message::OpenMyVoice)
-                .style(style::text_button),
-        ]
-        .spacing(12)
-        .align_y(iced::Alignment::Center),
-    ]
-    .spacing(10)
-    .into()
-}
-
-/// The My voice recorder: record (level meter, progress, finish early), then three versions to play and
-/// "Use this voice" / "Record again". The live voice changes only on "Use this voice".
-fn my_voice_panel(state: &MainState) -> Element<'static, Message> {
-    use crate::voice_test::{Phase, MIN_SECONDS, MY_VOICE_SECONDS};
-    use super::icons;
-    let t = style::tokens_for(state.settings.theme_dark);
-    let mv = &state.my_voice;
-    let mut col = column![row![
-        glyph_icon(icons::MIC, 16.0, t.primary),
-        text("Record my voice").size(15).font(bold()),
-        container(text("")).width(Length::Fill),
-        btn(text("Close").size(12).font(bold()).color(t.primary)).padding([4, 6]).on_press(Message::CloseMyVoice).style(style::text_button),
-    ]
-    .spacing(10)
-    .align_y(iced::Alignment::Center)]
-    .spacing(12);
-
-    if mv.running {
-        match mv.progress.phase {
-            Phase::Starting | Phase::Recording => {
-                let secs = mv.progress.recorded_s;
-                col = col
-                    .push(text("Talk normally, as on a call, the whole time. Reading a few sentences aloud works well.").size(13))
-                    .push(progress_bar(0.0..=MY_VOICE_SECONDS, secs).girth(Length::Fixed(8.0)).style(style::meter))
-                    .push(
-                        row![
-                            text(if mv.progress.phase == Phase::Starting {
-                                "Opening the microphone...".to_string()
-                            } else {
-                                format!("Recording: {secs:.0} s of {MY_VOICE_SECONDS:.0} s")
-                            })
-                            .size(12)
-                            .color(t.muted),
-                            container(text("")).width(Length::Fill),
-                            progress_bar(0.0..=1.0, mv.progress.level).length(Length::Fixed(90.0)).girth(Length::Fixed(6.0)).style(style::meter),
-                        ]
-                        .spacing(8)
-                        .align_y(iced::Alignment::Center),
-                    );
-                let finish = btn(text("Finish now").size(13).font(bold())).padding([8, 14]).style(style::outline);
-                col = col.push(if secs >= MIN_SECONDS { finish.on_press(Message::StopMyVoiceRecording) } else { finish });
-            }
-            _ => {
-                col = col
-                    .push(text(if mv.progress.step.is_empty() { "Preparing...".to_string() } else { mv.progress.step.clone() }).size(13))
-                    .push(text("Making your voice with the accent. This takes up to half a minute.").size(12).color(t.muted));
-            }
-        }
-        return col.into();
-    }
-
-    if let Some(e) = &mv.error {
-        col = col.push(text(e.clone()).size(12).color(t.danger));
-    }
-    match &mv.results {
-        Some(r) => {
-            col = col.push(
-                text(format!("Heard {:.0} s of your speech. Play each one (use headphones), then use it if you like it.", r.speech_s))
-                    .size(12)
-                    .color(t.muted),
-            );
-            for v in &r.versions {
-                let playing = mv.playing.as_ref().is_some_and(|(k, _)| *k == v.key);
-                let (icon, msg) = if playing {
-                    (icons::STOP, Message::StopMyVoicePlayback)
-                } else {
-                    (icons::PLAY, Message::PlayMyVoice(v.key.clone()))
-                };
-                let play = btn(container(glyph_icon(icon, 15.0, Color::WHITE)).center_x(Length::Fill).center_y(Length::Fill))
-                    .width(32)
-                    .height(32)
-                    .padding(0)
-                    .on_press(msg)
-                    .style(style::primary);
-                col = col.push(
-                    container(
-                        row![play, text(v.label.clone()).size(14).font(bold()).color(if playing { t.primary } else { t.text }).width(Length::Fill)]
-                            .spacing(10)
-                            .align_y(iced::Alignment::Center),
-                    )
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(style::soft_box),
-                );
-            }
-            col = col.push(
-                row![
-                    btn(container(text("Use this voice").size(13).font(bold()).color(Color::WHITE)).center_x(Length::Fill))
-                        .width(Length::Fill)
-                        .padding([9, 0])
-                        .on_press(Message::UseMyVoice)
-                        .style(style::primary),
-                    btn(text("Record again").size(13).font(bold())).padding([8, 14]).on_press(Message::StartMyVoice).style(style::outline),
-                ]
-                .spacing(10)
-                .align_y(iced::Alignment::Center),
-            );
-        }
-        None => {
-            col = col
-                .push(
-                    text(format!(
-                        "Record {MY_VOICE_SECONDS:.0} seconds of your voice. Then you hear it as recorded, in your own voice with the \
-                         American accent, and the nearest American voice, and choose whether to use it."
-                    ))
-                    .size(13),
-                )
-                .push(
-                    btn(container(text("Start recording").size(14).font(bold()).color(Color::WHITE)).center_x(Length::Fill))
-                        .width(Length::Fill)
-                        .padding([11, 0])
-                        .on_press(Message::StartMyVoice)
-                        .style(style::primary),
-                )
-                .push(text("Your call keeps working while you record. The recording stays on this PC.").size(12).color(t.muted));
-        }
-    }
-    col.into()
-}
-
-/// Select and its status line: side by side when there is room, stacked otherwise.
-fn accent_row<'a>(wide: bool, select: Element<'a, Message>, line: Element<'a, Message>) -> Element<'a, Message> {
-    if wide {
-        row![select, line].spacing(18).align_y(iced::Alignment::Center).into()
-    } else {
-        column![select, line].spacing(8).into()
-    }
-}
-
-fn microphone_tab(state: &MainState, wide: bool) -> Element<'_, Message> {
+fn microphone_tab(state: &MainState, _wide: bool) -> Element<'_, Message> {
     let h = &state.handles;
     let dark = state.settings.theme_dark;
     let t = style::tokens_for(dark);
@@ -2297,59 +2076,26 @@ fn microphone_tab(state: &MainState, wide: bool) -> Element<'_, Message> {
             h.echo_cancel.is_on(),
             Message::ToggleEchoCancel,
         ))
-        .push(gated_row(state, lic.accent, "Accent conversion", Some("Indian \u{2192} American English \u{00B7} adds about 0.5 s delay"), state.settings.accent_on, Message::ToggleAccent));
+        .push(gated_row(
+            state,
+            lic.accent,
+            "Accent conversion",
+            Some("Indian \u{2192} American English \u{00B7} keeps your own voice \u{00B7} adds about 0.3 s delay"),
+            state.settings.accent_on,
+            Message::ToggleAccent,
+        ));
 
     // What the accent stage is REALLY doing (the switch only records the click): green = converting, amber = starting,
     // red = on but not converting, grey = off.
     let status = h.accent.status();
-    let label = crate::ui_logic::voice_pick_label(&state.settings);
-    let auto_note = crate::ui_logic::voice_auto_note(
-        &state.settings,
-        h.voice_auto.state.load(std::sync::atomic::Ordering::Relaxed),
-        h.voice_auto.gender(),
-        h.voice_auto.confirmed.load(std::sync::atomic::Ordering::Relaxed),
-        crate::ui_logic::my_voice_in_use(&state.settings, h.voice_auto.own_ready.load(std::sync::atomic::Ordering::Relaxed)),
-    );
     let accent_color = match status.state {
         accent_onnx::pipeline::AccentState::Active => t.success,
         accent_onnx::pipeline::AccentState::Loading | accent_onnx::pipeline::AccentState::Starting => t.warning,
         accent_onnx::pipeline::AccentState::Paused | accent_onnx::pipeline::AccentState::Unavailable => t.danger,
         accent_onnx::pipeline::AccentState::Off => t.muted,
     };
-    if crate::ui_logic::VOICE_AUTO_OFFERED {
-        col = col.push(setting_row(
-            state,
-            "Auto voice",
-            Some("Detects a male or female voice and picks the matching Accent voice."),
-            state.settings.accent_voice_auto,
-            Message::ToggleVoiceAuto,
-        ));
-        if let Some(r) = detected_voice_row(state) {
-            col = col.push(r);
-        }
-    }
-    col = col.push(my_voice_rows(state));
-    let line: Element<'_, Message> = text(match &auto_note {
-        Some(n) => format!("{} \u{00B7} {n}", status.line()),
-        None => status.line(),
-    })
-    .size(12)
-    .color(accent_color)
-    .into();
-    if crate::ui_logic::voice_picker_shown(&state.settings) {
-        col = col.push(accent_row(
-            wide,
-            select_row(
-                state,
-                "Accent voice",
-                pick_list(&crate::ui_logic::VOICE_PICKS[..], Some(label), Message::SelectAccentVoice).padding([9, 12]).text_size(13).style(style::select).into(),
-            ),
-            line,
-        ));
-    } else {
-        // Auto picks the voice: no list, just what it is doing ("Listening to your voice…", "Detected: …").
-        col = col.push(line);
-    }
+    // No voice to choose in this build (the accent keeps the agent's own voice): just what the accent is doing.
+    col = col.push(text(status.line()).size(12).color(accent_color));
     col = col.push(setting_row(state, "Studio voice", Some("Fuller, clearer tone"), h.mic_studio.is_on(), Message::ToggleMicStudio));
     col = col.push(select_row(
         state,

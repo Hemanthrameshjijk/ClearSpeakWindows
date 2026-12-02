@@ -130,24 +130,19 @@ Section "Install"
   ; Visual C++ runtime next to the exe: onnxruntime.dll needs it and a fresh Windows may not have it installed.
   File /nonfatal "vendor\vcruntime\*.dll"
 
-  ; Accent-conversion model bundle (~270 MB), shipped as a folder next to the exe and installed into
-  ; %LOCALAPPDATA%\ClearSpeak\app_models on first use (setup.rs compares full contents). Put the files in
-  ; app\assets\app_models\ before building the installer; /nonfatal = the installer still builds without
-  ; them (Accent then reports "unavailable"). ecapa.onnx / librnnoise.dylib from the zip are not needed.
+  ; Accent-conversion model bundle (acc_conv, ~92 MB: the `outbound` model folder), shipped as a folder next to the
+  ; exe and installed into %LOCALAPPDATA%\ClearSpeak\app_models on first use (setup.rs compares full contents). Put
+  ; the files in app\assets\app_models\ (bvc\ included) before building the installer; /nonfatal = the installer
+  ; still builds without them (Accent then reports "unavailable"). No voice models: the accent keeps the agent's voice.
   SetOutPath "$INSTDIR\app_models"
-  File /nonfatal "assets\app_models\catalog.json"
-  File /nonfatal "assets\app_models\features.npz"
-  File /nonfatal "assets\app_models\american_voices.npz"
-  File /nonfatal "assets\app_models\converter_best_v6dmel.npz"
-  File /nonfatal "assets\app_models\converter_best_v6dmel.onnx"
-  File /nonfatal "assets\app_models\converter_best_v6dmel.dec.onnx"
-  File /nonfatal "assets\app_models\vocoder_causal_hifigan_best.npz"
-  File /nonfatal "assets\app_models\vocoder_causal_hifigan_best.onnx"
-  ; Accent voice "Auto" (male / female detection, crates/gender): the int8 ECAPA voice fingerprint model (~21 MB) and
-  ; the trained classifier (crates/gender/tools/train_gender.py). Without them Auto says "unavailable" and the agent
-  ; picks a voice by hand.
-  File /nonfatal "assets\app_models\ecapa.onnx"
-  File /nonfatal "assets\app_models\gender.npz"
+  File /nonfatal "assets\app_models\FrameProcessorCfg.json"
+  File /nonfatal "assets\app_models\mel2ppg.ort"
+  File /nonfatal "assets\app_models\mel2ppg_first.ort"
+  File /nonfatal "assets\app_models\wav2emb.ort"
+  File /nonfatal "assets\app_models\ppg2wav.ort"
+  SetOutPath "$INSTDIR\app_models\bvc"
+  File /nonfatal "assets\app_models\bvc\FrameProcessorCfg.json"
+  File /nonfatal "assets\app_models\bvc\bvc_wb_inbound_7M_cmpr_2.ort"
   SetOutPath "$INSTDIR"
 
   ; Live-transcript speech model (~210 MB). The app looks for it in %LOCALAPPDATA%\ClearSpeak\asr_models (this

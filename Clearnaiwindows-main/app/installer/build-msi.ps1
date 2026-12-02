@@ -49,8 +49,9 @@ Add-File (Find-Asset "assets\advanced_dfnet16k_model_best_onnx.tar.gz") "advance
 Add-File (Find-Asset "assets\bpo_v1_onnx.tar.gz") "bpo_v1_onnx.tar.gz"
 $vc = Find-Asset "vendor\vcruntime"
 if ($vc) { Get-ChildItem $vc -Filter *.dll | ForEach-Object { Add-File $_.FullName $_.Name } } else { Write-Warning "No vendor\vcruntime: the Visual C++ runtime is not bundled" }
-foreach ($f in @("catalog.json", "features.npz", "american_voices.npz", "converter_best_v6dmel.npz", "converter_best_v6dmel.onnx",
-                 "converter_best_v6dmel.dec.onnx", "vocoder_causal_hifigan_best.npz", "vocoder_causal_hifigan_best.onnx", "ecapa.onnx", "gender.npz")) {
+# Accent (acc_conv): the `outbound` model folder, bvc\ included. No voice models: the accent keeps the agent's voice.
+foreach ($f in @("FrameProcessorCfg.json", "mel2ppg.ort", "mel2ppg_first.ort", "wav2emb.ort", "ppg2wav.ort",
+                 "bvc\FrameProcessorCfg.json", "bvc\bvc_wb_inbound_7M_cmpr_2.ort")) {
     Add-File (Find-Asset "assets\app_models\$f") "app_models\$f" -Optional
 }
 foreach ($f in @("fast_conformer_with_laughter_MatMul_qu8.ort", "vocab.txt")) { Add-File (Find-Asset "assets\asr_models\$f") "asr_models\$f" -Optional }

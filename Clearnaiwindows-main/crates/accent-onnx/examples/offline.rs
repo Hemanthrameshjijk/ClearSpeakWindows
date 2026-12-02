@@ -2,15 +2,14 @@
 //!
 //!   offline <in48.f32> <out_prefix> [stage]
 //!
-//! Writes `<prefix>_24k.f32` (AccentStream output, vocoder lag dropped) and `<prefix>_48k.f32` (the app's chain:
-//! CausalDownsampler3x -> AccentStream -> CausalUpsampler2x, no leveler). With `stage` it also feeds the real
+//! Writes `<prefix>_16k.f32` (AccentStream output) and `<prefix>_48k.f32` (the app's chain:
+//! CausalDownsampler3x -> AccentStream -> CausalUpsampler3x, no leveler). With `stage` it also feeds the real
 //! `AccentStage` (leveler + worker + jitter buffer) 10 ms frames at wall-clock pace and writes `<prefix>_stage48k.f32`.
 use accent_onnx::pipeline::{start, AccentConfig};
-use accent_onnx::resample::CausalUpsampler2x;
 use accent_onnx::{find_models_dir, init_runtime, AccentStream};
 use dsp_core::Stage;
 use std::path::PathBuf;
-use accent_onnx::causal_resampler::CausalDownsampler3x;
+use accent_onnx::causal_resampler::{CausalDownsampler3x, CausalUpsampler3x};
 
 fn read(p: &str) -> Vec<f32> {
     std::fs::read(p).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
@@ -27,19 +26,19 @@ fn main() {
     let x48 = read(inp);
 
     init_runtime(&dll).unwrap();
-    let mut eng = AccentStream::load(&models, 4, "american_male_1").unwrap();
+    let mut eng = AccentStream::load(&models, 1, "").unwrap();
     let mut down = CausalDownsampler3x::new(97);
     let mut x16 = down.push(&x48);
     x16.extend(vec![0.0; 800]);
-    let mut wet24 = Vec::new();
+    let mut wet16 = Vec::new();
     for c in x16.chunks(800) {
-        wet24.extend(eng.push(c).unwrap());
+        wet16.extend(eng.push(c).unwrap());
     }
-    wet24.extend(eng.flush().unwrap());
-    let wet48 = CausalUpsampler2x::new(97).push(&wet24);
-    write(&format!("{prefix}_24k.f32"), &wet24);
+    wet16.extend(eng.flush().unwrap());
+    let wet48 = CausalUpsampler3x::new(97).push(&wet16);
+    write(&format!("{prefix}_16k.f32"), &wet16);
     write(&format!("{prefix}_48k.f32"), &wet48);
-    eprintln!("24k: {} samples, 48k: {} samples", wet24.len(), wet48.len());
+    eprintln!("16k: {} samples, 48k: {} samples", wet16.len(), wet48.len());
 
     if a.get(3).map(String::as_str) == Some("stage") {
         let mut cfg = AccentConfig::new(dll);

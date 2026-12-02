@@ -2,7 +2,6 @@
 //! pace (10 ms each), exactly as the mic pipeline does. Skips (passes) without the model bundle.
 
 use accent_onnx::pipeline::{start, AccentConfig, AccentState};
-use accent_onnx::resample::CausalUpsampler2x;
 use accent_onnx::{find_models_dir, init_runtime, AccentStream};
 use dsp_core::Stage;
 use std::path::{Path, PathBuf};
@@ -88,7 +87,7 @@ fn realtime_stage_runs_clean_and_reports_latency() {
     }
     let st = handle.status();
     let (rc, rv) = handle.rtf_split();
-    eprintln!("{} | converter RTF {rc:.2} vocoder RTF {rv:.2} | underruns {} dropped_in {} catchups {}", st.line(), st.underruns, st.dropped_input, st.catchups);
+    eprintln!("{} | content+voice RTF {rc:.2} generator RTF {rv:.2} | underruns {} dropped_in {} catchups {}", st.line(), st.underruns, st.dropped_input, st.catchups);
     assert_eq!(st.underruns, 0, "jitter buffer underran");
     assert_eq!(st.dropped_input, 0);
     assert!(active_frames > x48.len() / 480 / 2, "stage was Active for only {active_frames} frames");
@@ -99,12 +98,12 @@ fn realtime_stage_runs_clean_and_reports_latency() {
     let mut down = CausalDownsampler3x::new(97);
     let mut x16 = down.push(&x48);
     x16.extend(vec![0.0; 800]);
-    let mut wet24 = Vec::new();
+    let mut wet16 = Vec::new();
     for c in x16.chunks(800) {
-        wet24.extend(eng.push(c).unwrap());
+        wet16.extend(eng.push(c).unwrap());
     }
-    wet24.extend(eng.flush().unwrap());
-    let wet48 = CausalUpsampler2x::new(97).push(&wet24);
+    wet16.extend(eng.flush().unwrap());
+    let wet48 = CausalUpsampler3x::new(97).push(&wet16);
 
     let win = 120; // 2.5 ms
     let (ea, eb) = (envelope(&out[speech_start..], win), envelope(&wet48[speech_start.min(wet48.len())..], win));

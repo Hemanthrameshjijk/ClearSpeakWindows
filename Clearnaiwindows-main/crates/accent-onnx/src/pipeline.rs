@@ -2,9 +2,9 @@
 //! all model work happens on a dedicated worker thread.
 //!
 //! ```text
-//!  mic thread (480 @ 48 kHz, no allocation)                worker thread (100 ms pushes)
-//!  AccentStage::process --in ring--> 48k -> 16k (causal) -> leveler -> AccentStream (mel, converter,
-//!        ^                                                              vocoder) -> 24k -> 48k (causal)
+//!  mic thread (480 @ 48 kHz, no allocation)                worker thread (20 ms pushes)
+//!  AccentStage::process --in ring--> 48k -> 16k (causal) -> leveler -> AccentStream (acc_conv: content +
+//!        ^                                                              own voice -> generator) -> 16k -> 48k
 //!        +-- jitter buffer <--out ring-- 480 @ 48 kHz  <-----------------------------------+
 //! ```
 //!
@@ -12,7 +12,6 @@
 //! crossfades (40 ms, in a quiet moment) to the incoming (BVC-only) signal, keeps the engine running, and reports a "paused"
 //! state; it returns to the accent output once the worker has caught up and the jitter buffer has refilled.
 
-use crate::resample::CausalUpsampler2x;
 use crate::{find_models_dir, init_runtime, AccentStream, VOICE_NAMES};
 use dsp_core::{Consumer, Producer, RingBuffer, Stage, FRAME_SAMPLES};
 use std::collections::VecDeque;
@@ -20,17 +19,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use crate::causal_resampler::CausalDownsampler3x;
+use crate::causal_resampler::{CausalDownsampler3x, CausalUpsampler3x};
 
-/// Worker push size: 100 ms of 48 kHz audio (-> 1600 samples at 16 kHz = 8 mel frames). 100 ms needs ~35% less CPU
-/// than 50 ms (RTF 0.45 vs 0.69 at 4 threads) for +25 ms delay, which keeps it real-time when other apps load the PC.
-const PUSH48: usize = 4800;
-const PUSH16: usize = 1600;
-const PUSH_MS: f32 = 100.0;
+/// Worker push size: one acc_conv hop, 20 ms of 48 kHz audio (-> 320 samples at 16 kHz). The engine works in 20 ms
+/// hops anyway, so a bigger push only adds delay (half a push of waiting plus a burst the jitter buffer must cover).
+const PUSH48: usize = 960;
+const PUSH16: usize = 320;
+const PUSH_MS: f32 = 20.0;
 /// Input backlog (48 kHz samples) above which the worker skips ahead instead of falling further behind.
 // Above the longest stall the mic side still covers on the converted voice (cushion up to 300 ms + 300 ms of
 // concealment): skipping input any earlier dropped words while the converted voice kept playing.
-const MAX_BACKLOG48: usize = 7 * PUSH48;
+const MAX_BACKLOG48: usize = 33_600; // 700 ms
 const RING_SECONDS: usize = 1;
 const RAMP_SAMPLES: f32 = 1920.0; // 40 ms crossfade
 const REPRIME_HOLDOFF_FRAMES: u32 = 100; // 1 s of dry after a long stall before trusting the accent again
@@ -43,18 +42,19 @@ const GAP_RAMP: usize = 96;
 /// The jitter buffer is trimmed back only after this many quiet 10 ms frames in a row (real silence, not a quiet
 /// moment inside a word) and only if the audio about to be dropped is quiet too.
 const QUIET_FRAMES_BEFORE_TRIM: u32 = 15;
-/// Starting jitter buffer, ms. 100 ms was too tight: one slow inference push (another app, Transcript) drained it.
-pub const DEFAULT_JITTER_MS: u32 = 160;
+/// Starting jitter buffer, ms. With 20 ms pushes one slow push costs ~20-40 ms, not the 100+ ms of the old 100 ms
+/// pushes (which needed 160); the buffer still grows by itself after an underrun (up to 300 ms).
+pub const DEFAULT_JITTER_MS: u32 = 80;
 // RTF 1.0 is the real limit (above it the output falls behind). Pausing at 0.9 for 2 s flapped on PCs that run right at
 // 0.90-0.95 (log: paused/resumed every few seconds, each a 40 ms crossfade the listener hears), so pause only when
 // clearly over, for 5 s, and resume only once clearly under, for 3 s.
 const SLOW_RTF: f32 = 0.97;
-const SLOW_WINDOW: usize = 50; // pushes = 5 s
+const SLOW_WINDOW: usize = 250; // 20 ms pushes = 5 s
 // Must sit clearly above the normal running RTF (0.55-0.8 on this PC) or a paused stage could never recover.
 // Resume once clearly under the 0.97 pause level. 0.80 sat inside the normal running range of some PCs
 // (0.74-0.88 measured), so a paused accent could stay paused for the whole call.
 const RECOVER_RTF: f32 = 0.90;
-const RECOVER_WINDOW: usize = 30; // pushes = 3 s
+const RECOVER_WINDOW: usize = 150; // 20 ms pushes = 3 s
 const LEVEL_TARGET_RMS: f32 = 0.06;
 const RESAMPLER_TAPS: usize = 97;
 
@@ -255,14 +255,11 @@ pub struct AccentConfig {
 
 /// ORT intra-op threads for the accent sessions. Override: `CLEARSPEAK_ACCENT_THREADS`.
 ///
-/// Measured 26 Nov 2026 on a 12-thread PC (int8 converter, 100 ms pushes, `accent_bench live`, BVC + Accent +
-/// AutoGain, 20-30 s): more threads only buy RTF headroom and cost total CPU; the added delay is the same (~530 ms).
-///   1 thread: 83% of one core, RTF 0.72 | 2: 95-108%, RTF 0.49-0.57, mic p99 2.4 ms, max 6.9 ms, 0 underruns
-///   4: 114%, RTF 0.51 | 8: 139-158%, RTF 0.38-0.47, mic max 10.6 ms (the old rule on this PC)
-/// So 2 threads wherever there is room for them; 1 on a 2-3 core PC (the audio threads need the other cores). The
-/// old 4..8-thread rule dated from the fp32 converter with 50 ms pushes, when fewer threads could not keep up.
-pub fn accent_threads_for_cores(cores: usize) -> usize {
-    if cores <= 3 { 1 } else { 2 }
+/// acc_conv runs many tiny kernels per 20 ms hop, where a thread pool only adds overhead. Measured 2 Dec 2026 on a
+/// 12-thread PC (`tests/pipeline.rs` real-time run, 20 ms pushes): 1 thread RTF 0.48, 2 threads RTF 0.46, both
+/// 0 underruns and the same delay. So 1 thread everywhere; the CPU-limit setting can still ask for more.
+pub fn accent_threads_for_cores(_cores: usize) -> usize {
+    1
 }
 
 /// The "CPU limit" setting (tenths of a core; 0 = Auto) turned into accent threads: 1 core -> 1 thread (lightest,
@@ -918,7 +915,7 @@ mod tests {
 
     #[test]
     fn accent_thread_tiers_by_core_count() {
-        let expect = [(0, 1), (1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (8, 2), (12, 2), (64, 2)];
+        let expect = [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (8, 1), (12, 1), (64, 1)];
         for (cores, threads) in expect {
             assert_eq!(accent_threads_for_cores(cores), threads, "cores = {cores}");
         }
@@ -944,7 +941,7 @@ mod tests {
 
     #[test]
     fn accent_threads_follow_the_cpu_limit() {
-        assert_eq!(accent_threads_for_budget(12, 0), 2, "Auto = the core rule");
+        assert_eq!(accent_threads_for_budget(12, 0), 1, "Auto = the core rule");
         assert_eq!(accent_threads_for_budget(12, 10), 1);
         assert_eq!(accent_threads_for_budget(12, 15), 2);
         assert_eq!(accent_threads_for_budget(12, 20), 3);
@@ -1061,7 +1058,7 @@ pub fn convert_offline_with(models: &std::path::Path, threads: usize, voice: u8,
         eng.set_own_voice(fp)?;
     }
     let mut down = CausalDownsampler3x::new(RESAMPLER_TAPS);
-    let mut up = CausalUpsampler2x::new(RESAMPLER_TAPS);
+    let mut up = CausalUpsampler3x::new(RESAMPLER_TAPS);
     let mut leveler = Leveler::new();
     let mut x16: Vec<f32> = Vec::with_capacity(x48.len() / 3 + PUSH16);
     for c in x48.chunks(PUSH48) {
@@ -1113,7 +1110,7 @@ fn worker(sh: Arc<Shared>, mut in_cons: Consumer<f32>, mut out_prod: Producer<f3
     let mut seen_own = u32::MAX;
     let mut seen_gen = sh.generation.load(Relaxed);
     let mut down = CausalDownsampler3x::new(RESAMPLER_TAPS);
-    let mut up = CausalUpsampler2x::new(RESAMPLER_TAPS);
+    let mut up = CausalUpsampler3x::new(RESAMPLER_TAPS);
     let mut leveler = Leveler::new();
     let mut buf48 = vec![0.0f32; PUSH48];
     let mut x16: Vec<f32> = Vec::with_capacity(4 * PUSH16);
@@ -1212,8 +1209,8 @@ fn worker(sh: Arc<Shared>, mut in_cons: Consumer<f32>, mut out_prod: Producer<f3
             let mut chunk: Vec<f32> = x16.drain(..PUSH16).collect();
             leveler.process(&mut chunk);
             match eng.push(&chunk) {
-                Ok(audio24) => {
-                    let wet48 = up.push(&audio24);
+                Ok(audio16) => {
+                    let wet48 = up.push(&audio16);
                     for s in wet48 {
                         let _ = out_prod.push(s); // full ring: drop (the mic side will skip ahead anyway)
                     }
@@ -1258,10 +1255,9 @@ fn worker(sh: Arc<Shared>, mut in_cons: Consumer<f32>, mut out_prod: Producer<f3
                 ok_streak = 0;
             }
         }
-        // Added delay = model look-ahead + mel window reach + both resamplers + waiting for a full push
-        // + compute + the fixed jitter buffer + one mic frame.
+        // Added delay = the converter's own delay (measured end to end, frontend windows included) + both resamplers
+        // + waiting for a full push + compute + the fixed jitter buffer + one mic frame.
         let lat = eng.algorithmic_latency_ms()
-            + 25.0
             + (down.group_delay_samples_48k + up.group_delay_samples_48k) as f32 / 48.0
             + PUSH_MS / 2.0
             + mean * PUSH_MS
@@ -1274,7 +1270,7 @@ fn worker(sh: Arc<Shared>, mut in_cons: Consumer<f32>, mut out_prod: Producer<f3
 
 /// Most one push counts for in the slow-CPU average. A single push that spans a stall (the PC sleeping or waking, a
 /// suspended process) measured RTF 208 and paused the accent for a CPU that was idle; capped, one such push moves the
-/// 50-push mean by at most ~0.03, while a PC that is really too slow still averages over the limit.
+/// 250-push (5 s) mean by at most ~0.008, while a PC that is really too slow still averages over the limit.
 const RTF_SAMPLE_CAP: f32 = 2.0;
 
 /// Adds one push's real-time factor to the window (capped, see [`RTF_SAMPLE_CAP`]) and returns the window's mean.

@@ -2,7 +2,11 @@
 //! transcript search/format helpers. Nothing here touches iced, the engine or the OS, so it is all unit-tested.
 
 /// False in builds made with `--features no-voice-auto`: no "Auto voice" switch, and Auto is never on.
-pub const VOICE_AUTO_OFFERED: bool = !cfg!(feature = "no-voice-auto");
+/// This build's accent engine (acc_conv) always speaks with the agent's own voice, so there is no Accent voice to
+/// detect or pick: Auto voice, the voice list and My voice are not offered.
+pub const VOICE_AUTO_OFFERED: bool = false;
+/// The Accent voice list and My voice (see [`VOICE_AUTO_OFFERED`]).
+pub const VOICE_CHOICE_OFFERED: bool = false;
 /// The Accent voice picker: the male voices, then the female ones (`accent_onnx::MALE_VOICES`, `FEMALE_VOICES`;
 /// labels from `VOICE_CHOICES`). "Auto" is a switch of its own; while it is on the picker is hidden
 /// (`voice_picker_shown`), and switching it on listens to the voice from scratch.
@@ -26,7 +30,7 @@ pub fn voice_pick_label(s: &crate::settings::Settings) -> &'static str {
 /// The voice picker is shown only while Auto is off (Auto picks the voice itself) and My voice is off (it replaces
 /// the American voice).
 pub fn voice_picker_shown(s: &crate::settings::Settings) -> bool {
-    !(VOICE_AUTO_OFFERED && s.accent_voice_auto) && !s.accent_own_voice
+    VOICE_CHOICE_OFFERED && !(VOICE_AUTO_OFFERED && s.accent_voice_auto) && !s.accent_own_voice
 }
 
 /// My voice really replaces the American voice: switched on, and a recording saved for the signed-in person.
@@ -652,13 +656,25 @@ mod tests {
     }
 
     #[test]
+    fn this_build_never_shows_a_voice_list() {
+        // acc_conv keeps the agent's own voice: no list, whatever an older build saved.
+        let mut s = crate::settings::Settings::default();
+        assert!(!VOICE_AUTO_OFFERED && !VOICE_CHOICE_OFFERED);
+        for (auto, own) in [(false, false), (true, false), (false, true), (true, true)] {
+            s.accent_voice_auto = auto;
+            s.accent_own_voice = own;
+            assert!(!voice_picker_shown(&s), "auto {auto} own {own}");
+        }
+    }
+
+    #[test]
     fn the_voice_list_is_hidden_while_auto_picks_the_voice() {
         let mut s = crate::settings::Settings::default();
         s.accent_voice = 5;
         s.accent_voice_auto = true;
-        assert_eq!(voice_picker_shown(&s), !VOICE_AUTO_OFFERED, "Auto on: no list (unless this build has no Auto)");
+        assert_eq!(voice_picker_shown(&s), VOICE_CHOICE_OFFERED && !VOICE_AUTO_OFFERED, "Auto on: no list (unless this build has no Auto)");
         s.accent_voice_auto = false;
-        assert!(voice_picker_shown(&s), "Auto off: pick a voice");
+        assert_eq!(voice_picker_shown(&s), VOICE_CHOICE_OFFERED, "Auto off: pick a voice (if this build offers a choice)");
         assert_eq!(voice_pick_label(&s), "American female 2");
         assert_eq!(VOICE_PICKS.len(), accent_onnx::VOICE_CHOICES.len(), "only real voices in the list; Auto is a switch");
         assert!(VOICE_PICKS.iter().all(|p| accent_onnx::VOICE_CHOICES.contains(p)), "{VOICE_PICKS:?}");
