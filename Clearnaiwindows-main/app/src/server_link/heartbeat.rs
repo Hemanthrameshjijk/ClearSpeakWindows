@@ -60,6 +60,15 @@ pub fn state_word(s: &EngineState, mic_stalled: bool, preshift_due: bool) -> &'s
     }
 }
 
+/// The reason behind an `error` state, in a few words for the admin. Pure.
+pub fn problem_text(s: &EngineState, mic_stalled: bool) -> Option<String> {
+    match (&s.problem, mic_stalled) {
+        (Some(p), _) => Some(p.clone()),
+        (None, true) => Some("the microphone sends no sound (unplugged, muted in Windows, or blocked by privacy settings)".into()),
+        (None, false) => None,
+    }
+}
+
 /// The microphone is on but processed nothing since the last heartbeat (missing or stopped device). Pure.
 pub fn mic_stalled(s: &EngineState, frames_before: Option<u64>) -> bool {
     s.mic_on && frames_before.is_some_and(|f| f == s.mic_frames)
@@ -191,8 +200,13 @@ fn report(client: &super::client::Client, id: &str, result: &Result<String, Stri
 /// One heartbeat and what its answer asks for. Returns how long to wait before the next one.
 fn beat(client: &super::client::Client, state: &EngineState, frames_before: Option<u64>) -> Duration {
     let policy_ver = super::policy::current().map_or(0, |p| p.ver);
-    let word = state_word(state, mic_stalled(state, frames_before), super::live().preshift_due);
-    let b = body(state, word, policy_ver, super::outbox::count(), license_exp());
+    let stalled = mic_stalled(state, frames_before);
+    let word = state_word(state, stalled, super::live().preshift_due);
+    let mut b = body(state, word, policy_ver, super::outbox::count(), license_exp());
+    // Why it is an error, shown under "Error" on the Admin Server's Live agents page.
+    if let Some(p) = problem_text(state, stalled) {
+        b["problem"] = json!(p);
+    }
     let r: Reply = match client.post("/v2/agent/heartbeat", &b) {
         Ok(r) => r,
         Err(super::client::CallError::Http(404, _)) => return NOT_THERE,
@@ -270,6 +284,9 @@ mod tests {
         let broken = EngineState { problem: Some("no virtual microphone".into()), lowend_step: 2, ..call.clone() };
         assert_eq!(state_word(&broken, false, true), "error");
         assert_eq!(state_word(&call, true, false), "error", "a stopped microphone");
+        assert_eq!(problem_text(&broken, false).as_deref(), broken.problem.as_deref());
+        assert!(problem_text(&call, true).unwrap().contains("microphone"));
+        assert_eq!(problem_text(&ok, false), None);
         assert!(mic_stalled(&ok, Some(100)));
         assert!(!mic_stalled(&ok, Some(90)));
         assert!(!mic_stalled(&ok, None), "nothing to compare with yet");
