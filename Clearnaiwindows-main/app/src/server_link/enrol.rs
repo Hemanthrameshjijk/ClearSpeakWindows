@@ -16,6 +16,8 @@ pub struct EnrolBody<'a> {
     pub windows_user: &'a str,
     pub user_name: &'a str,
     pub user_email: &'a str,
+    /// The person chosen in the installer ("" = let the server decide from the Windows login / email / name).
+    pub person_name: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -57,7 +59,7 @@ enum Outcome {
     TryLater(String),
 }
 
-fn try_once(url: &str, token: &str) -> Outcome {
+fn try_once(url: &str, token: &str, person: &str) -> Outcome {
     let Some(device_code) = crate::device_id::code() else { return Outcome::TryLater("still reading this PC's details".into()) };
     let settings = crate::settings::load();
     let key = DeviceKey::generate();
@@ -72,6 +74,7 @@ fn try_once(url: &str, token: &str) -> Outcome {
         windows_user: &win_user,
         user_name: &user_name,
         user_email: settings.user_email.trim(),
+        person_name: person,
     };
     let Ok(bytes) = serde_json::to_vec(&body) else { return Outcome::TryLater("could not build the request".into()) };
     let (status, text) = match crate::online_license::http::post(&format!("{url}/v2/agent/enrol"), &bytes, &[]) {
@@ -112,7 +115,7 @@ pub fn spawn_if_needed() {
             if crate::online_license::load().activated() {
                 return; // activated by hand meanwhile
             }
-            match try_once(&cfg.server_url, &cfg.enroll_token) {
+            match try_once(&cfg.server_url, &cfg.enroll_token, &cfg.person_name) {
                 Outcome::Done => {
                     crate::log_info!("[server] this PC is enrolled with the Admin Server");
                     return;
@@ -147,9 +150,10 @@ mod tests {
             windows_user: "ACME\\ravi",
             user_name: "Ravi Kumar",
             user_email: "",
+            person_name: "Ravi Kumar",
         };
         let v: serde_json::Value = serde_json::to_value(&b).unwrap();
-        for k in ["enroll_token", "device_code", "device_pubkey", "app_version", "hostname", "windows_user", "user_name", "user_email"] {
+        for k in ["enroll_token", "device_code", "device_pubkey", "app_version", "hostname", "windows_user", "user_name", "user_email", "person_name"] {
             assert!(v.get(k).is_some(), "{k}");
         }
         assert_eq!(v["windows_user"], "ACME\\ravi");

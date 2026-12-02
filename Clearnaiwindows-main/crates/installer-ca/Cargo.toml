@@ -1,0 +1,11 @@
+[package]
+name = "installer-ca"
+version.workspace = true
+edition.workspace = true
+description = "Custom actions of the ClearSpeak MSI: check the Admin Server and the person on the setup screens, then trust the server's certificate and write agent.json"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = "1"

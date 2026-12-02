@@ -2,11 +2,19 @@
   ClearSpeak MSI (WiX Toolset 5), for IT deployment by Group Policy, Intune or SCCM. Built by build-msi.ps1, which
   stages the program, libraries and models into one folder ($(var.Payload)) first.
 
+  Interactive install (double-click): Welcome -> Admin Server address + enrolment token (checked against the server,
+  with a "Trust this server" step for a certificate this PC does not trust yet) -> the person's name (the server says
+  existing person or new person) -> summary -> install. The checks run in installer_ca.dll (crates/installer-ca).
+
   Silent install pointed at an Admin Server:
-      msiexec /i ClearSpeak.msi /qn SERVER=https://clearspeak.company.local ENROLL=CSE1-...
+      msiexec /i ClearSpeak.msi /qn SERVER=https://clearspeak.company.local ENROLL=CSE1-... [PERSON_NAME="Asha Kumar"]
+              [TRUST_THUMBPRINT=96FCEC2E...]
   Properties:
-      SERVER, ENROLL    written to HKLM\SOFTWARE\Policies\ClearSpeak (ServerUrl, EnrollToken), which the app reads when
-                        there is no %ProgramData%\ClearSpeak\agent.json. Kept on uninstall and upgrade (like agent.json).
+      SERVER, ENROLL    written to HKLM\SOFTWARE\Policies\ClearSpeak (ServerUrl, EnrollToken) and to
+                        %ProgramData%\ClearSpeak\agent.json, which the app reads first. Kept on uninstall and upgrade.
+      PERSON_NAME       the person this PC belongs to: the Admin Server uses the existing person of that name, or creates
+                        them, at enrolment (PersonName / agent.json person_name). Empty = decided by the Windows login.
+      TRUST_THUMBPRINT  silent installs: trust the Admin Server's certificate if its SHA-1 thumbprint is this one.
       AUTOSTART=1       start ClearSpeak at every user's sign-in (HKLM Run). Default: the app's own per-user switch.
       DESKTOP_SHORTCUT=0  no desktop shortcut (default 1).
 
@@ -32,6 +40,21 @@
     <Property Id="AUTOSTART" Secure="yes" />
     <Property Id="SERVER" Secure="yes" />
     <Property Id="ENROLL" Secure="yes" Hidden="yes" />
+    <Property Id="PERSON_NAME" Secure="yes" />
+    <Property Id="TRUSTCERT" Secure="yes" />
+    <Property Id="SERVER_CERT_DER" Secure="yes" Hidden="yes" />
+    <Property Id="TRUST_THUMBPRINT" Secure="yes" />
+    <!-- The install step's data holds the enrolment token: keep it out of msiexec logs. -->
+    <Property Id="ApplyAgentConfig" Hidden="yes" />
+
+    <!-- Setup-screen checks and the install-time step (crates/installer-ca). -->
+    <Binary Id="CsCa" SourceFile="$(var.CaDll)" />
+    <CustomAction Id="CheckServer" BinaryRef="CsCa" DllEntry="CheckServer" Execute="immediate" Return="check" />
+    <CustomAction Id="CheckPerson" BinaryRef="CsCa" DllEntry="CheckPerson" Execute="immediate" Return="check" />
+    <!-- As SYSTEM: trust the certificate the person approved (or TRUST_THUMBPRINT names), write agent.json. -->
+    <CustomAction Id="ApplyAgentConfig" BinaryRef="CsCa" DllEntry="ApplyAgentConfig" Execute="deferred" Impersonate="no" Return="check" />
+    <SetProperty Id="ApplyAgentConfig" Value="[SERVER]|[ENROLL]|[PERSON_NAME]|[SERVER_CERT_DER]|[TRUST_THUMBPRINT]"
+                 Before="ApplyAgentConfig" Sequence="execute" Condition="SERVER AND NOT REMOVE" />
 
     <!-- The .exe (NSIS) installer's install: 32-bit view of the uninstall key, InstallLocation has no trailing slash. -->
     <Property Id="NSISDIR">
@@ -44,7 +67,137 @@
                   ExeCommand="&quot;[NSISDIR]\Uninstall.exe&quot; /S _?=[NSISDIR]" />
     <InstallExecuteSequence>
       <Custom Action="RemoveExeInstall" After="InstallInitialize" Condition="NSISDIR AND NOT Installed AND NOT REMOVE" />
+      <Custom Action="ApplyAgentConfig" After="WriteRegistryValues" Condition="SERVER AND NOT REMOVE" />
     </InstallExecuteSequence>
+
+    <UI Id="ClearSpeakUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="Minimal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CsServerDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CsSummaryDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="Installed AND PATCH" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <!-- 1. Admin Server + token -->
+      <Dialog Id="CsServerDlg" Width="370" Height="270" Title="ClearSpeak Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Connect to your Admin Server" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Setup checks the server and the token before it goes on." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="ServerLabel" Type="Text" X="20" Y="58" Width="330" Height="12" NoPrefix="yes" Text="Admin Server address (for example https://192.168.1.10):" />
+        <Control Id="ServerEdit" Type="Edit" X="20" Y="72" Width="330" Height="18" Property="SERVER" Text="{200}" />
+        <Control Id="TokenLabel" Type="Text" X="20" Y="100" Width="330" Height="12" NoPrefix="yes" Text="Enrolment token (Admin Server &gt; Downloads &gt; New installer setting):" />
+        <Control Id="TokenEdit" Type="Edit" X="20" Y="114" Width="330" Height="18" Property="ENROLL" Text="{200}" />
+        <Control Id="Help1" Type="Text" X="20" Y="146" Width="330" Height="30" NoPrefix="yes" Text="Ask your admin for both. When you click Next, setup connects to the server and checks the token." />
+        <Control Id="Help2" Type="Text" X="20" Y="180" Width="330" Height="30" NoPrefix="yes" Text="If Windows does not trust the server's certificate yet, setup shows its fingerprint and asks whether to trust it." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="WelcomeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="DoAction" Value="CheckServer" Order="1" />
+          <Publish Event="SpawnDialog" Value="CsCertDlg" Order="2" Condition="SERVER_CERT_UNTRUSTED = &quot;1&quot; AND TRUSTCERT &lt;&gt; &quot;1&quot;" />
+          <Publish Event="SpawnDialog" Value="CsMsgDlg" Order="3" Condition="SERVER_OK &lt;&gt; &quot;1&quot; AND SERVER_CERT_UNTRUSTED &lt;&gt; &quot;1&quot;" />
+          <Publish Event="NewDialog" Value="CsPersonDlg" Order="4" Condition="SERVER_OK = &quot;1&quot;" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- 2. The person -->
+      <Dialog Id="CsPersonDlg" Width="370" Height="270" Title="ClearSpeak Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Who uses this PC?" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="[SERVER_SUMMARY]" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="NameLabel" Type="Text" X="20" Y="60" Width="330" Height="12" NoPrefix="yes" Text="Your full name, as your admin knows you:" />
+        <Control Id="NameEdit" Type="Edit" X="20" Y="74" Width="330" Height="18" Property="PERSON_NAME" Text="{200}" />
+        <Control Id="Help1" Type="Text" X="20" Y="106" Width="330" Height="40" NoPrefix="yes" Text="When you click Next, setup asks the Admin Server. If a person with this name is already there, this PC is added to them. If not, a new person with this name is created when ClearSpeak first starts." />
+        <Control Id="Help2" Type="Text" X="20" Y="152" Width="330" Height="30" NoPrefix="yes" Text="No password is needed: the enrolment token from the previous step is what lets this PC join." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="CsServerDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="DoAction" Value="CheckPerson" Order="1" />
+          <Publish Event="SpawnDialog" Value="CsMsgDlg" Order="2" Condition="PERSON_OK &lt;&gt; &quot;1&quot;" />
+          <Publish Event="NewDialog" Value="CsSummaryDlg" Order="3" Condition="PERSON_OK = &quot;1&quot;" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- 3. Summary -->
+      <Dialog Id="CsSummaryDlg" Width="370" Height="270" Title="ClearSpeak Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}All checked" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Click Next, then Install." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="ServerHead" Type="Text" X="20" Y="60" Width="330" Height="12" NoPrefix="yes" Text="Admin Server: [SERVER]" />
+        <Control Id="ServerLine" Type="Text" X="20" Y="74" Width="330" Height="30" NoPrefix="yes" Text="[SERVER_SUMMARY]" />
+        <Control Id="PersonLine" Type="Text" X="20" Y="110" Width="330" Height="40" NoPrefix="yes" Text="[PERSON_SUMMARY]" />
+        <Control Id="Help" Type="Text" X="20" Y="160" Width="330" Height="40" NoPrefix="yes" Text="ClearSpeak gets its license from the Admin Server by itself the first time it starts. Your admin sees this PC on the Live agents page." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="CsPersonDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- A problem found by a check -->
+      <Dialog Id="CsMsgDlg" Width="290" Height="120" Title="ClearSpeak Setup">
+        <Control Id="Text" Type="Text" X="15" Y="15" Width="260" Height="70" NoPrefix="yes" Text="[CS_MSG]" />
+        <Control Id="OK" Type="PushButton" X="117" Y="93" Width="56" Height="17" Default="yes" Cancel="yes" Text="OK">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <!-- A server certificate this PC does not trust yet -->
+      <Dialog Id="CsCertDlg" Width="310" Height="190" Title="ClearSpeak Setup">
+        <Control Id="Text1" Type="Text" X="15" Y="12" Width="280" Height="36" NoPrefix="yes" Text="Windows on this PC does not trust the Admin Server's security certificate yet. That is normal for an Admin Server with its own certificate." />
+        <Control Id="Text2" Type="Text" X="15" Y="52" Width="280" Height="12" NoPrefix="yes" Text="Certificate fingerprint (SHA-1):" />
+        <Control Id="Thumb" Type="Text" X="15" Y="66" Width="280" Height="14" NoPrefix="yes" Text="{\WixUI_Font_Title}[SERVER_CERT_THUMB]" />
+        <Control Id="Text3" Type="Text" X="15" Y="88" Width="280" Height="50" NoPrefix="yes" Text="If it matches the fingerprint your admin gave you, click Trust: setup adds this certificate to the PC's trusted certificates when it installs. Then click Next again." />
+        <Control Id="Trust" Type="PushButton" X="160" Y="160" Width="66" Height="17" Default="yes" Text="&amp;Trust">
+          <Publish Property="TRUSTCERT" Value="1" />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="232" Y="160" Width="66" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+    </UI>
+    <UIRef Id="WixUI_Common" />
 
     <!-- A running ClearSpeak locks its files: stop it first (the engine restarts at the next sign-in or start). -->
     <util:CloseApplication Id="CloseEngine" Target="clearspeak-engine.exe" TerminateProcess="1" RebootPrompt="no" />
@@ -103,6 +256,9 @@
       </Component>
       <Component Id="EnrollToken" Directory="INSTALLFOLDER" Guid="E7B2914C-5F3A-4D08-B6C1-9A0E2D4F8B63" Permanent="yes" Condition="ENROLL">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\ClearSpeak" Name="EnrollToken" Value="[ENROLL]" Type="string" KeyPath="yes" />
+      </Component>
+      <Component Id="PersonName" Directory="INSTALLFOLDER" Guid="3D6F2A91-8C47-4B1E-A5D2-7E9C0B4F1A63" Permanent="yes" Condition="PERSON_NAME">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\ClearSpeak" Name="PersonName" Value="[PERSON_NAME]" Type="string" KeyPath="yes" />
       </Component>
     </Feature>
   </Package>

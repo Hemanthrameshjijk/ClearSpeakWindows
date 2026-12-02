@@ -2,16 +2,19 @@
 Builds target\release\ClearSpeak.msi from target\release\clearspeak.exe and clearspeak-engine.exe (run
 `cargo build --release -p clearspeak-app --bins` first) and the same assets the .exe installer ships.
 
-    powershell -ExecutionPolicy Bypass -File app\installer\build-msi.ps1 [-AssetsFrom <other app folder>] [-UtilExt <path>]
+    powershell -ExecutionPolicy Bypass -File app\installer\build-msi.ps1 [-AssetsFrom <other app folder>] [-UtilExt <path>] [-UiExt <path>]
 
 Needs the WiX Toolset 5 (`dotnet tool install --global wix --version 5.0.2`) and its Util extension
-(`wix extension add -g WixToolset.Util.wixext/5.0.2`, or pass -UtilExt with the extension's .dll).
+(`wix extension add -g WixToolset.Util.wixext/5.0.2`, or pass -UtilExt with the extension's .dll), and its UI extension for
+the setup screens (`wix extension add -g WixToolset.UI.wixext/5.0.2`, or -UiExt). Also build the setup-screen checks:
+`cargo build --release -p installer-ca` (target\release\installer_ca.dll).
 -AssetsFrom: an app folder holding the git-ignored assets (assets\app_models, assets\asr_models, vendor\vcruntime)
 when this checkout has none. Missing optional assets are skipped with a warning, as in installer.nsi.
 #>
 param(
     [string]$AssetsFrom = "",
     [string]$UtilExt = "WixToolset.Util.wixext",
+    [string]$UiExt = "WixToolset.UI.wixext",
     [string]$Wix = "wix"
 )
 $ErrorActionPreference = "Stop"
@@ -62,7 +65,9 @@ $out = Join-Path $release "ClearSpeak.msi"
 $productCode = "{" + [guid]::NewGuid().ToString().ToUpper() + "}"
 $updater = Join-Path $release "clearspeak-updater.exe"
 if (-not (Test-Path $updater)) { throw "Build clearspeak-updater.exe first (cargo build --release -p clearspeak-app --bins)." }
-& $Wix build -arch x64 -ext $UtilExt -d "Version=$version" -d "ProductCode=$productCode" -d "Updater=$updater" -d "Payload=$stage" -d "AppDir=$app" -o $out (Join-Path $PSScriptRoot "ClearSpeak.wxs")
+$caDll = Join-Path $release "installer_ca.dll"
+if (-not (Test-Path $caDll)) { throw "Build installer_ca.dll first (cargo build --release -p installer-ca)." }
+& $Wix build -arch x64 -ext $UtilExt -ext $UiExt -d "CaDll=$caDll" -d "Version=$version" -d "ProductCode=$productCode" -d "Updater=$updater" -d "Payload=$stage" -d "AppDir=$app" -o $out (Join-Path $PSScriptRoot "ClearSpeak.wxs")
 if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 Remove-Item -Force (Join-Path $release "ClearSpeak.wixpdb") -ErrorAction SilentlyContinue
 $mb = [math]::Round((Get-Item $out).Length / 1MB)

@@ -1,9 +1,12 @@
 //! `%ProgramData%\ClearSpeak\agent.json`: the Admin Server's address and, optionally, an enrolment token, written by
 //! the installer from the Admin Server's Downloads page. Read-only for the app (it never writes ProgramData).
 //! Without that file, the same values come from the registry (`HKLM\SOFTWARE\Policies\ClearSpeak`: `ServerUrl`,
-//! `EnrollToken`, `UpdateRing`), which the MSI (`SERVER=` / `ENROLL=`) or a Group Policy writes.
+//! `EnrollToken`, `UpdateRing`, `PersonName`), which the MSI (`SERVER=` / `ENROLL=` / `PERSON_NAME=`, or its setup
+//! screens) or a Group Policy writes. `person_name` is the person chosen in the installer: at enrolment the Admin
+//! Server joins this PC to the existing person of that name, or creates them.
 //!
-//!     {"server_url": "https://clearspeak.company.local", "enroll_token": "CSE1-....", "update_ring": "everyone"}
+//!     {"server_url": "https://clearspeak.company.local", "enroll_token": "CSE1-....", "update_ring": "everyone",
+//!      "person_name": "Asha Kumar"}
 
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -14,6 +17,7 @@ pub struct AgentConfig {
     pub server_url: String,
     pub enroll_token: String,
     pub update_ring: String,
+    pub person_name: String,
 }
 
 fn path() -> Option<PathBuf> {
@@ -38,6 +42,7 @@ fn tidy(mut c: AgentConfig) -> AgentConfig {
     c.server_url = c.server_url.trim().trim_end_matches('/').to_string();
     c.enroll_token = c.enroll_token.trim().to_string();
     c.update_ring = c.update_ring.trim().to_string();
+    c.person_name = c.person_name.split_whitespace().collect::<Vec<_>>().join(" ");
     c
 }
 
@@ -53,6 +58,7 @@ fn from_registry() -> Option<AgentConfig> {
         server_url: reg::read("ServerUrl").unwrap_or_default(),
         enroll_token: reg::read("EnrollToken").unwrap_or_default(),
         update_ring: reg::read("UpdateRing").unwrap_or_default(),
+        person_name: reg::read("PersonName").unwrap_or_default(),
     });
     (!c.server_url.is_empty()).then_some(c)
 }
@@ -118,5 +124,12 @@ mod tests {
         assert_eq!(c.update_ring, "");
         assert!(parse("not json").is_none());
         assert_eq!(parse("{}").unwrap(), AgentConfig::default());
+    }
+
+    #[test]
+    fn the_person_chosen_in_the_installer_is_read_and_tidied() {
+        let c = parse("{\"server_url\": \"https://cs.local\", \"person_name\": \"  Asha   Kumar \"}").unwrap();
+        assert_eq!(c.person_name, "Asha Kumar");
+        assert_eq!(parse("{\"server_url\": \"https://cs.local\"}").unwrap().person_name, "", "older files have none");
     }
 }
