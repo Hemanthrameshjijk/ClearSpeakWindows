@@ -73,9 +73,81 @@ pub fn delete_all(dir: &Path) -> (usize, Option<String>) {
     (n, err)
 }
 
+/// A call recording for the Call recording tab's list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentRecording {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub modified: SystemTime,
+    /// Length from the WAV header's byte rate (0 when the header cannot be read).
+    pub secs: u64,
+}
+
+/// Seconds of audio in a WAV file of `bytes` with this 44-byte `header` (PCM). 0 when it is not a WAV header. Pure.
+pub fn wav_secs(header: &[u8], bytes: u64) -> u64 {
+    if header.len() < 44 || &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return 0;
+    }
+    let rate = u32::from_le_bytes([header[28], header[29], header[30], header[31]]) as u64;
+    if rate == 0 {
+        return 0;
+    }
+    bytes.saturating_sub(44) / rate
+}
+
+/// The newest `n` call recordings (`*_call*.wav`) in `dir`, newest first.
+pub fn recent_recordings(dir: &Path, n: usize) -> Vec<RecentRecording> {
+    use std::io::Read;
+    let mut out: Vec<RecentRecording> = transcript_files(dir)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+        .filter_map(|p| {
+            let meta = std::fs::metadata(&p).ok()?;
+            let mut header = [0u8; 44];
+            let secs = std::fs::File::open(&p).and_then(|mut f| f.read_exact(&mut header)).map_or(0, |_| wav_secs(&header, meta.len()));
+            Some(RecentRecording {
+                name: p.file_stem()?.to_string_lossy().into_owned(),
+                modified: meta.modified().ok()?,
+                secs,
+                path: p,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.truncate(n);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wav_header_gives_the_length() {
+        let mut h = [0u8; 44];
+        h[0..4].copy_from_slice(b"RIFF");
+        h[8..12].copy_from_slice(b"WAVE");
+        h[28..32].copy_from_slice(&(192_000u32).to_le_bytes()); // 48 kHz, stereo, 16-bit
+        assert_eq!(wav_secs(&h, 44 + 192_000 * 65), 65);
+        assert_eq!(wav_secs(&h, 10), 0);
+        assert_eq!(wav_secs(&[0u8; 44], 1_000_000), 0, "not a WAV");
+    }
+
+    #[test]
+    fn recent_recordings_lists_call_wavs_newest_first() {
+        let dir = temp_dir("recent");
+        for (i, name) in ["2026-12-01_call_a.wav", "2026-12-02_call_b.wav", "notes.wav", "2026-12-02_call_b.txt"].iter().enumerate() {
+            std::fs::write(dir.join(name), vec![0u8; 10]).unwrap();
+            let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + i as u64 * 60);
+            let f = std::fs::File::options().write(true).open(dir.join(name)).unwrap();
+            f.set_modified(t).unwrap();
+        }
+        let list = recent_recordings(&dir, 10);
+        let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["2026-12-02_call_b", "2026-12-01_call_a"], "only the app's call recordings");
+        assert_eq!(recent_recordings(&dir, 1).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("clearspeak-tx-{tag}-{}", std::process::id()));

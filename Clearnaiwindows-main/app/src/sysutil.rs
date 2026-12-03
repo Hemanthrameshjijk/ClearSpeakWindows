@@ -219,6 +219,40 @@ pub fn open_folder(_dir: &Path) -> Result<(), String> {
     Err("opening a folder is only supported on Windows".to_string())
 }
 
+/// Opens a file with its default program (a call recording: the PC's media player).
+#[cfg(windows)]
+pub fn open_file(file: &Path) -> Result<(), String> {
+    if !file.is_file() {
+        return Err(format!("{} is no longer there", file.display()));
+    }
+    std::process::Command::new("explorer.exe").arg(file).spawn().map(|_| ()).map_err(|e| format!("could not open {}: {e}", file.display()))
+}
+
+#[cfg(not(windows))]
+pub fn open_file(_file: &Path) -> Result<(), String> {
+    Err("opening a file is only supported on Windows".to_string())
+}
+
+/// Opens the file's folder with the file selected.
+#[cfg(windows)]
+pub fn show_in_folder(file: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if !file.is_file() {
+        return Err(format!("{} is no longer there", file.display()));
+    }
+    // explorer wants `/select,"<path>"` as one argument, quoted as it is.
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", file.display()))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not open {}: {e}", file.display()))
+}
+
+#[cfg(not(windows))]
+pub fn show_in_folder(_file: &Path) -> Result<(), String> {
+    Err("opening a folder is only supported on Windows".to_string())
+}
+
 /// Opens a web page in the default browser (Windows `explorer.exe <url>`).
 #[cfg(windows)]
 pub fn open_url(url: &str) -> Result<(), String> {

@@ -10,7 +10,7 @@
 //! * [`policy`]: the admin's signed policy (features off / locked on, upload settings), enforced in `license_gate`.
 //! * [`outbox`] and [`events`]: events stored locally and uploaded in batches.
 //! * [`logs`]: yesterday's log once a day (instead of the log shares when the policy says so).
-//! * [`heartbeat`]: live status every 30 s and the admin's commands.
+//! * [`heartbeat`]: live status every few seconds (the server sets the pace) and the admin's commands.
 //! * [`recordings`] and [`transcripts`]: a call's WAV and masked transcript after the call.
 //! * [`listen`]: live listen for a supervisor.
 //! * [`update`]: a newer release, downloaded and checked, offered with "Update now".
@@ -126,13 +126,23 @@ pub fn rules_now() -> crate::license_gate::Rules {
     // Read only when the policy asks for it (one small file every few seconds).
     let preshift_due = s.preshift == "required" && !crate::voice_test::preshift_passed_today();
     crate::tray::set_quit_allowed(!no_quit);
+    let no_password = s.no_password();
+    let password_hash = s.settings_password_hash;
     let l = live();
-    if l.rules != rules || l.no_quit != no_quit || l.hide_preshift != hide_preshift || l.preshift_due != preshift_due {
+    if l.rules != rules
+        || l.no_quit != no_quit
+        || l.hide_preshift != hide_preshift
+        || l.preshift_due != preshift_due
+        || l.no_password != no_password
+        || l.password_hash != password_hash
+    {
         update_live(|l| {
             l.rules = rules;
             l.no_quit = no_quit;
             l.hide_preshift = hide_preshift;
             l.preshift_due = preshift_due;
+            l.no_password = no_password;
+            l.password_hash = password_hash;
         });
     }
     rules

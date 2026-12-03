@@ -510,7 +510,7 @@ fn page_action(state: &MainState) -> Element<'_, Message> {
             }
         }
         Tab::Transcript => {
-            if state.settings.transcript_on {
+            if crate::license_gate::locked_or(state.handles.server().rules.transcript, state.settings.transcript_on) {
                 chip("Listening", ChipKind::Ok, dark)
             } else {
                 chip("Off", ChipKind::Off, dark)
@@ -519,7 +519,9 @@ fn page_action(state: &MainState) -> Element<'_, Message> {
         Tab::Recording => match state.handles.recording() {
             Some(r) if r.paused => chip("On hold", ChipKind::Warn, dark),
             Some(_) => chip("Recording", ChipKind::Bad, dark),
-            None if state.settings.record_calls => chip("Waiting for a call", ChipKind::Ok, dark),
+            None if crate::license_gate::locked_or(state.handles.server().rules.record, state.settings.record_calls) => {
+                chip("Waiting for a call", ChipKind::Ok, dark)
+            }
             None => chip("Off", ChipKind::Off, dark),
         },
         Tab::Devices => icon_button(super::icons::REFRESH, "Refresh devices", Message::RefreshDevices, style::outline, t.muted_strong),
@@ -794,7 +796,14 @@ fn profile_tab(state: &MainState) -> Element<'_, Message> {
         licence = licence.push(
             row![
                 text("Signing out removes the license from this PC. Your admin can send it again.").size(12).color(t.muted).width(Length::Fill),
-                btn(text("Sign out").size(13)).padding([9, 18]).on_press(Message::SignOut).style(style::outline),
+                {
+                    // Two clicks: a stray click must not switch every feature off in the middle of a shift.
+                    let armed = state.sign_out_armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10));
+                    btn(text(if armed { "Click again to sign out" } else { "Sign out" }).size(13))
+                        .padding([9, 18])
+                        .on_press(Message::AskSignOut)
+                        .style(move |th, st| if armed { style::danger(th, st) } else { style::outline(th, st) })
+                },
             ]
             .spacing(10)
             .align_y(iced::Alignment::Center),
@@ -1392,6 +1401,51 @@ pub fn view_bar(state: &MainState) -> Element<'_, Message> {
 /// The card shown when the program is clicked: your voice (level, device, Cancel noise, accent), the live transcript, a
 /// Refresh that puts the devices back to the defaults, and a big Mute button. Problems show right under the header.
 /// The gear opens the full window, after the settings password. Undecorated and draggable; Escape or the X hides it (ClearSpeak keeps running in the tray).
+/// The card's "Calls" section: the recording state, and the Record and Live transcript switches (greyed out with a
+/// note when the Admin Server locks them).
+fn calls_card_section(state: &MainState) -> Element<'static, Message> {
+    use crate::license_gate::{locked_or, Mode};
+    let dark = state.settings.theme_dark;
+    let t = style::tokens_for(dark);
+    let rules = state.handles.server().rules;
+    let record_now = locked_or(rules.record, state.settings.record_calls);
+    let transcript_now = locked_or(rules.transcript, state.settings.transcript_on);
+    let (state_line, color) = match state.handles.recording() {
+        Some(r) if r.paused => (format!("On hold \u{00B7} {}", r.app), t.warning),
+        Some(r) => (format!("Recording {} \u{00B7} {}:{:02}", r.app, r.secs / 60, r.secs % 60), t.danger),
+        None if record_now => ("Waiting for a call".to_string(), t.success),
+        None => ("Not recording calls".to_string(), t.muted),
+    };
+    let switch = move |title: &'static str, desc: &'static str, on: bool, mode: Mode, msg: fn(bool) -> Message| -> Element<'static, Message> {
+        let desc = match mode {
+            Mode::Agent => desc,
+            Mode::On => "Kept on by your admin",
+            Mode::Off => "Switched off by your admin",
+        };
+        row![
+            column![text(title).size(15), text(desc).size(12).color(t.muted)].spacing(3).width(Length::Fill),
+            toggler(on).on_toggle_maybe((mode == Mode::Agent).then_some(msg)).size(24).style(style::toggle),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center)
+        .into()
+    };
+    column![
+        row![
+            text("Calls").size(16).font(bold()),
+            container(text("")).width(Length::Fill),
+            text("\u{25CF}").size(11).color(color),
+            text(state_line).size(13).color(color),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
+        switch("Record calls", "Audio and transcript of each call", record_now, rules.record, Message::ToggleRecordCalls),
+        switch("Live transcript", "Your words on screen as you speak", transcript_now, rules.transcript, Message::ToggleTranscript),
+    ]
+    .spacing(12)
+    .into()
+}
+
 pub fn view_card(state: &MainState) -> Element<'_, Message> {
     use super::icons;
     let dark = state.settings.theme_dark;
@@ -1494,7 +1548,13 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
                     ),
                     bluetooth_hint(state),
                     if allowed(state).nc || allowed(state).bvc {
-                        switch_row("Cancel noise", "Background noise and voices".to_string(), t.muted, cancel_on, Message::ToggleCancelNoise)
+                        switch_row(
+                            "Cancel noise",
+                            "Background noise and voices on your microphone".to_string(),
+                            t.muted,
+                            cancel_on,
+                            Message::ToggleCancelNoise,
+                        )
                     } else {
                         locked_row(state, "Cancel noise")
                     },
@@ -1541,10 +1601,11 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
             .on_press(Message::OpenVoiceTest)
             .style(style::outline);
 
+            let calls = section(calls_card_section(state));
             let mut body = if state.handles.server().hide_preshift {
-                column![profile_row, voice, refresh].spacing(12)
+                column![profile_row, voice, calls, refresh].spacing(12)
             } else {
-                column![profile_row, voice, test_voice, refresh].spacing(12)
+                column![profile_row, voice, calls, test_voice, refresh].spacing(12)
             };
             if state.settings.exposure_meter_on && state.settings.call_audio_on {
                 body = body.push(exposure_text(state, 12.0));
@@ -2134,6 +2195,19 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
     } else if !ready {
         col = col.push(text("Call audio isn't set up yet. Choose your devices in the Devices tab.").size(13).color(amber_text(dark)));
     }
+    // The caller's cleanup only runs on sound that goes through ClearSpeak: without a call-audio source the call app
+    // plays straight to the headset (and a recording only copies it), so these switches would do nothing.
+    if !ready && (h.speaker_noise.is_on() || state.settings.speaker_bvc_on) {
+        col = col.push(
+            text(
+                "Noise removal and background voice removal for the caller are switched on but cannot work yet: \
+                 in Devices, pick \"ClearSpeak Speaker\" as the call audio source, and in your call app set the speaker to \
+                 \"Speakers (ClearSpeak Virtual Audio Device)\". Until then you hear the caller without cleanup.",
+            )
+            .size(13)
+            .color(amber_text(dark)),
+        );
+    }
     let status_text = if ready {
         format!("Call audio: {}", status_label(state.speaker_status))
     } else if !state.settings.call_audio_on {
@@ -2256,9 +2330,19 @@ fn transcript_tab(state: &MainState) -> Element<'_, Message> {
         asr_onnx::pipeline::TranscriptState::Unavailable => t.danger,
         asr_onnx::pipeline::TranscriptState::Off => t.muted,
     };
+    let lock = state.handles.server().rules.transcript;
+    let transcript_now = crate::license_gate::locked_or(lock, state.settings.transcript_on);
+    let sub = match lock {
+        crate::license_gate::Mode::Agent => "Saved automatically for this call",
+        crate::license_gate::Mode::On => "Kept on by your admin",
+        crate::license_gate::Mode::Off => "Switched off by your admin",
+    };
     let mut col = column![row![
-        column![text("Live transcript").size(16).font(bold()), text("Saved automatically for this call").size(13).color(t.muted)].spacing(4),
-        toggler(state.settings.transcript_on).on_toggle(Message::ToggleTranscript).size(26).style(style::toggle),
+        column![text("Live transcript").size(16).font(bold()), text(sub).size(13).color(t.muted)].spacing(4),
+        toggler(transcript_now)
+            .on_toggle_maybe((lock == crate::license_gate::Mode::Agent).then_some(Message::ToggleTranscript))
+            .size(26)
+            .style(style::toggle),
         container(text("")).width(Length::Fill),
         text("\u{25CF}").size(11).color(color),
         text(status.line()).size(13).color(color),
@@ -2271,7 +2355,7 @@ fn transcript_tab(state: &MainState) -> Element<'_, Message> {
     if let Some(rec) = &recording {
         col = col.push(recording_line(rec, &t));
     }
-    if state.settings.transcript_on || recording.is_some() {
+    if transcript_now || recording.is_some() {
         let (lines, partial) = state.handles.transcript.snapshot(500);
         let all: Vec<(u32, String)> = ui_logic::labelled_lines(&lines);
         let shown = ui_logic::filter_lines(&all, &state.transcript_query);
@@ -2360,21 +2444,51 @@ fn recording_line<'a>(rec: &crate::ipc::RecordingWire, t: &style::Tokens) -> Ele
     .into()
 }
 
+/// The newest call recordings with Play and Show in folder.
+fn recent_recordings_list<'a>(state: &'a MainState, t: &style::Tokens) -> Element<'a, Message> {
+    let mut col = column![text("Recent recordings").size(15).font(bold())].spacing(8);
+    if state.recent_recordings.is_empty() {
+        col = col.push(text("No recordings yet.").size(13).color(t.muted));
+    }
+    for r in &state.recent_recordings {
+        let len = if r.secs == 0 { String::new() } else { format!("{}:{:02}", r.secs / 60, r.secs % 60) };
+        col = col.push(
+            row![
+                text(r.name.clone()).size(13).width(Length::Fill),
+                text(len).size(13).color(t.muted),
+                btn(text("Play").size(13)).padding([6, 14]).on_press(Message::PlayRecording(r.path.clone())).style(style::outline),
+                btn(text("Show in folder").size(13)).padding([6, 14]).on_press(Message::ShowRecording(r.path.clone())).style(style::outline),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center),
+        );
+    }
+    if let Some(note) = &state.recording_note {
+        col = col.push(text(note.as_str()).size(12).color(t.warning));
+    }
+    col.into()
+}
+
 /// Call recording: on/off, and which of the three ways finds where each call starts and ends.
 fn recording_tab(state: &MainState) -> Element<'_, Message> {
     use crate::call_session::{METHOD_API, METHOD_EYEBEAM, METHOD_SCREEN, METHOD_VOICE};
     let t = style::tokens_for(state.settings.theme_dark);
     let s = &state.settings;
+    let lock = state.handles.server().rules.record;
+    let record_now = crate::license_gate::locked_or(lock, s.record_calls);
+    let about = match lock {
+        crate::license_gate::Mode::Agent => "Each call gets its own files: audio (you on the left, the caller on the right) and the transcript.",
+        crate::license_gate::Mode::On => "Kept on by your admin. Each call gets its own audio file and transcript.",
+        crate::license_gate::Mode::Off => "Switched off by your admin: calls are not recorded on this PC.",
+    };
     let mut col = column![row![
-        column![
-            text("Record calls automatically").size(16).font(bold()),
-            text("Each call gets its own files: audio (you on the left, the caller on the right) and the transcript.")
-                .size(13)
-                .color(t.muted),
-        ]
-        .spacing(4)
-        .width(Length::Fill),
-        toggler(s.record_calls).on_toggle(Message::ToggleRecordCalls).size(26).style(style::toggle),
+        column![text("Record calls automatically").size(16).font(bold()), text(about).size(13).color(t.muted),]
+            .spacing(4)
+            .width(Length::Fill),
+        toggler(record_now)
+            .on_toggle_maybe((lock == crate::license_gate::Mode::Agent).then_some(Message::ToggleRecordCalls))
+            .size(26)
+            .style(style::toggle),
     ]
     .spacing(24)
     .align_y(iced::Alignment::Center)]
@@ -2391,9 +2505,10 @@ fn recording_tab(state: &MainState) -> Element<'_, Message> {
                 );
             }
         }
-        None if s.record_calls => col = col.push(text("Waiting for a call.").size(13).color(t.muted)),
+        None if record_now => col = col.push(text("Waiting for a call.").size(13).color(t.muted)),
         None => {}
     }
+    col = col.push(recent_recordings_list(state, &t));
 
     col = col.push(text("How calls are found").size(15).font(bold()));
     let option = |m: u8, title: &'static str, about: &'static str| -> Element<'_, Message> {

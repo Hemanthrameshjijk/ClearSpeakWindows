@@ -230,7 +230,9 @@ impl AutoRecord {
             protect_vicidial_password(host);
         }
         let settings = host.settings.lock().unwrap().clone();
-        let on = settings.record_calls;
+        let rules = crate::server_link::live().rules;
+        // The Admin Server may lock recording on or off; otherwise the agent's own switch.
+        let on = crate::license_gate::locked_or(rules.record, settings.record_calls);
         self.call_id_now = calls.call_id().map(str::to_string);
         self.caller_app_tick(host, on);
         if self.armed != Some(on) {
@@ -305,7 +307,7 @@ impl AutoRecord {
             if (waited >= Duration::from_secs(3) && h.transcript.pending() == 0) || waited >= Duration::from_secs(60) {
                 self.transcript_off_from = None;
                 // Not if the agent switched the live transcript on meanwhile.
-                if std::mem::take(&mut self.transcript_auto) && !settings.transcript_on {
+                if std::mem::take(&mut self.transcript_auto) && !crate::license_gate::locked_or(rules.transcript, settings.transcript_on) {
                     h.transcript.set_enabled(false);
                 }
             }
@@ -338,7 +340,8 @@ impl AutoRecord {
                 // Timed like the WAV: from the start of its pre-roll.
                 h.transcript.begin_call(stem, &header, pre_roll_secs as u32);
                 self.transcript_off_from = None;
-                if !h.transcript.enabled() {
+                // A call's transcript, unless the Admin Server locked transcription off.
+                if !h.transcript.enabled() && crate::server_link::live().rules.transcript != crate::license_gate::Mode::Off {
                     h.transcript.set_enabled(true);
                     self.transcript_auto = true;
                 }
@@ -1106,8 +1109,18 @@ pub fn run_engine() {
             let mut last_logged = String::new();
             // What the license allowed at the previous check; a feature allowed again is restored from the settings.
             let mut before: Option<crate::license_gate::Allowed> = None;
+            // The transcript lock at the previous check (to give the agent's own switch back when it is lifted).
+            let mut transcript_lock = crate::license_gate::Mode::Agent;
+            let mut policy_seen = crate::server_link::policy::generation();
             loop {
-                thread::sleep(Duration::from_secs(5));
+                // Every 5 s, and at once (within a second) when a new policy arrives from the Admin Server.
+                for _ in 0..5 {
+                    thread::sleep(Duration::from_secs(1));
+                    if crate::server_link::policy::generation() != policy_seen {
+                        break;
+                    }
+                }
+                policy_seen = crate::server_link::policy::generation();
                 let devices = crate::device_id::texts();
                 if devices.is_empty() {
                     continue; // still reading this PC's identity
@@ -1134,6 +1147,28 @@ pub fn run_engine() {
                     crate::license_gate::restore(&host.handles, prev, allowed, &settings);
                 }
                 crate::license_gate::force_on(&host.handles, rules.forced(licensed), &settings);
+                // The live transcript, when the Admin Server locks it on or off.
+                {
+                    use crate::license_gate::Mode;
+                    let t = &host.handles.transcript;
+                    match rules.transcript {
+                        Mode::On if !t.enabled() => t.set_enabled(true),
+                        Mode::Off if t.enabled() => t.set_enabled(false),
+                        // Lock lifted: back to the agent's own switch (a recorded call keeps its transcript running).
+                        Mode::Agent if transcript_lock != Mode::Agent => {
+                            if settings.transcript_on {
+                                t.set_enabled(true);
+                            } else if host.recording.lock().unwrap().is_none() {
+                                t.set_enabled(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if rules.transcript != transcript_lock {
+                        crate::log_info!("[server] live transcript: {:?} by the admin's rules", rules.transcript);
+                        transcript_lock = rules.transcript;
+                    }
+                }
                 // The first policy on this PC: its defaults for the agent's own switches (once).
                 if let Some(defaults) = crate::server_link::policy::take_first_defaults() {
                     apply_policy_defaults(&host, &defaults, allowed);

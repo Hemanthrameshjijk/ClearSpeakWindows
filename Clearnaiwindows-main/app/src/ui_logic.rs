@@ -604,6 +604,12 @@ pub fn settings_password_ok(input: &str) -> bool {
     input == SETTINGS_PASSWORD
 }
 
+/// With the Admin Server's own password (`hash` from the policy) only that one opens the full window; without one (or
+/// a hash this version cannot read) the built-in password does.
+pub fn settings_password_ok_with(input: &str, hash: &str) -> bool {
+    crate::server_link::policy::password_matches(hash, input).unwrap_or_else(|| settings_password_ok(input))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +822,19 @@ mod tests {
         for bad in ["", "12345", "adminlemonpeak", " AdminLemonpeak", "AdminLemonpeak ", "AdminLemon"] {
             assert!(!settings_password_ok(bad), "{bad:?} must not unlock");
         }
+    }
+
+    #[test]
+    fn the_admin_servers_password_replaces_the_built_in_one() {
+        let h = "pbkdf2-sha256$1000$MDEyMzQ1Njc4OWFiY2RlZg$DLVY3VnF6r-cnIydSdx5k1tkmszjc6t87lXSR7APuz4";
+        assert!(settings_password_ok_with("Shift-Lead#2026", h));
+        assert!(!settings_password_ok_with("AdminLemonpeak", h), "the built-in password no longer opens it");
+        assert!(settings_password_ok_with("AdminLemonpeak", ""));
+        assert!(!settings_password_ok_with("Shift-Lead#2026", ""));
+        // Made by the Admin Server itself (licsrv.agent2.policy.hash_app_password, 100000 rounds).
+        let server = "pbkdf2-sha256$100000$jByCQQXQ1GFfaHAA_GpApg$wtqoqxv1FftgG1qdMN0o0kHMWxb6KBJ5FuJqvmcISKg";
+        assert!(settings_password_ok_with("Shift-Lead#2026", server));
+        assert!(!settings_password_ok_with("Shift-Lead#2027", server));
     }
 
     #[test]

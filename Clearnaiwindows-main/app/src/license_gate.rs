@@ -36,11 +36,25 @@ pub enum Mode {
 }
 
 /// The policy's modes for the three licensed features. The default (all `Agent`) is today's behaviour.
+/// Also the live transcript and call recording, which are not licensed features: `On` / `Off` lock them, `Agent` leaves
+/// the agent's own switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Rules {
     pub nc: Mode,
     pub bvc: Mode,
     pub accent: Mode,
+    pub transcript: Mode,
+    pub record: Mode,
+}
+
+/// What a locked-or-not switch is now: the admin's lock, else the agent's own choice. Pure.
+pub fn locked_or(mode: Mode, own: bool) -> bool {
+    match mode {
+        Mode::On => true,
+        Mode::Off => false,
+        Mode::Agent => own,
+    }
 }
 
 impl Rules {
@@ -201,7 +215,7 @@ mod tests {
         let lic = Allowed { nc: true, bvc: false, accent: true };
         assert_eq!(Rules::default().narrow(lic), lic, "no policy: as today");
         assert_eq!(Rules::default().forced(lic), Allowed::NONE);
-        let r = Rules { nc: Mode::On, bvc: Mode::On, accent: Mode::Off };
+        let r = Rules { nc: Mode::On, bvc: Mode::On, accent: Mode::Off, ..Default::default() };
         assert_eq!(r.narrow(lic), Allowed { nc: true, bvc: false, accent: false }, "off hides; on cannot add an unlicensed feature");
         assert_eq!(r.forced(lic), Allowed { nc: true, bvc: false, accent: false }, "only licensed features are kept on");
         assert!(r.any_off() && !Rules::default().any_off());

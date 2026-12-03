@@ -128,6 +128,13 @@ struct MainState {
     reset_armed: bool,
     /// When "Delete all" transcripts was pressed once; a second press within 10 s deletes.
     delete_transcripts_armed: Option<std::time::Instant>,
+    /// When Sign out was clicked once; a second click within 10 s signs out.
+    sign_out_armed: Option<std::time::Instant>,
+    /// Call recording tab: the newest recordings (re-read every few seconds while the tab is open), when they were
+    /// read, and the result line of Play / Show in folder.
+    recent_recordings: Vec<crate::transcript_files::RecentRecording>,
+    recordings_read_at: Option<std::time::Instant>,
+    recording_note: Option<String>,
     cpu_percent: Option<f32>,
     /// Problems to show as a banner (every tab and the collapsed bar); `logged_alerts` remembers which keys were
     /// already written to the log so each problem is logged once when it appears and once when it clears.
@@ -228,6 +235,10 @@ impl MainState {
             diag_note: None,
             reset_armed: false,
             delete_transcripts_armed: None,
+            sign_out_armed: None,
+            recent_recordings: Vec::new(),
+            recordings_read_at: None,
+            recording_note: None,
             cpu_percent: None,
             alerts: Vec::new(),
             logged_alerts: Vec::new(),
@@ -342,6 +353,8 @@ pub enum Message {
     ApplyLicense,
     /// Forget the license on this PC and go back to the sign-in page (the Device Code stays the same).
     SignOut,
+    /// The Sign out button: the first click asks, a second within 10 s signs out.
+    AskSignOut,
     /// Hide the admin's messages shown so far (up to this number).
     DismissAdminMessage(u32),
     /// Start the update installer the engine downloaded and checked.
@@ -477,6 +490,9 @@ pub enum Message {
     CopyTranscript,
     ExportTranscript,
     OpenTranscriptFolder,
+    /// Call recording tab: play a recording with the PC's player, or show it in its folder.
+    PlayRecording(std::path::PathBuf),
+    ShowRecording(std::path::PathBuf),
     ToggleDarkTheme(bool),
     ToggleStartWithWindows(bool),
     ExportLogs,
@@ -581,6 +597,10 @@ fn mode_tasks(state: &mut MainState, compact: bool) -> Vec<iced::Task<Message>> 
 /// first (`SubmitPassword` calls this again once the password was right). Asked from the bar, which has no room for a
 /// password box, the window turns into the card.
 fn open_full(state: &mut MainState, tab: Tab) -> iced::Task<Message> {
+    // The Admin Server's policy may say the full window needs no password.
+    if !state.unlocked && state.handles.server().no_password {
+        state.unlocked = true;
+    }
     if !state.unlocked {
         let mut tasks = Vec::new();
         if !state.card || !state.settings.compact_mode {
@@ -750,7 +770,8 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
     }
     if matches!(message, Message::SubmitPassword) {
         if let Screen::Main(state) = screen {
-            let ok = state.password.as_ref().is_some_and(|p| crate::ui_logic::settings_password_ok(&p.input));
+            let hash = state.handles.server().password_hash;
+            let ok = state.password.as_ref().is_some_and(|p| crate::ui_logic::settings_password_ok_with(&p.input, &hash));
             if ok {
                 state.unlocked = true;
                 let tab = state.pending_tab;
@@ -1020,7 +1041,11 @@ fn feature_forced(state: &MainState) -> crate::license_gate::Allowed {
 /// True when `message` would switch off something the admin's policy keeps on. Such clicks are ignored.
 fn blocked_by_policy(state: &MainState, message: &Message) -> bool {
     let f = feature_forced(state);
+    let rules = state.handles.server().rules;
     match message {
+        // Locked on or off by the admin: the agent's switch does nothing (it is greyed out anyway).
+        Message::ToggleTranscript(_) => rules.transcript != crate::license_gate::Mode::Agent,
+        Message::ToggleRecordCalls(_) => rules.record != crate::license_gate::Mode::Agent,
         Message::ToggleMicNoise(false) => f.nc,
         Message::ToggleMicBvc(false) => f.bvc,
         Message::ToggleCancelNoise(false) => f.nc || f.bvc,
@@ -1046,11 +1071,16 @@ fn update_main(state: &mut MainState, message: Message) {
         return;
     }
     if blocked_by_policy(state, &message) {
-        state.license_note = Some("Your admin keeps this switched on.".to_string());
+        state.license_note = Some("Your admin's rules set this switch.".to_string());
         return;
     }
     match message {
         Message::Tick => {
+            // The Call recording tab's list: re-read every 3 s while it is shown (a small folder listing).
+            if state.tab == Tab::Recording && !state.settings.compact_mode && state.recordings_read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+                state.recordings_read_at = Some(std::time::Instant::now());
+                state.recent_recordings = crate::transcript_files::recent_recordings(&crate::setup::app_data_dir().join("transcripts"), 8);
+            }
             poll_voice_test(&mut state.voice_test);
             poll_voice_test(&mut state.my_voice);
             if let Some(list) = state.handles.device_switcher.take_devices() {
@@ -1275,6 +1305,13 @@ fn update_main(state: &mut MainState, message: Message) {
             let dir = crate::setup::app_data_dir().join("transcripts");
             state.transcript_note = crate::sysutil::open_folder(&dir).err();
         }
+        Message::PlayRecording(path) => {
+            crate::log_info!("[action] play a call recording");
+            state.recording_note = crate::sysutil::open_file(&path).err();
+        }
+        Message::ShowRecording(path) => {
+            state.recording_note = crate::sysutil::show_in_folder(&path).err();
+        }
         Message::ToggleDarkTheme(on) => {
             state.settings.theme_dark = on;
             persist(&state.settings);
@@ -1419,6 +1456,14 @@ fn update_main(state: &mut MainState, message: Message) {
                 if let Err(e) = crate::server_link::update::launch(&u.path) {
                     state.license_note = Some(format!("Could not start the update: {e}"));
                 }
+            }
+        }
+        Message::AskSignOut => {
+            if state.sign_out_armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10)) {
+                state.sign_out_armed = None;
+                update_main(state, Message::SignOut);
+            } else {
+                state.sign_out_armed = Some(std::time::Instant::now());
             }
         }
         Message::SignOut => {

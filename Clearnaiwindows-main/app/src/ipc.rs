@@ -197,6 +197,10 @@ pub struct ServerWire {
     pub hide_preshift: bool,
     /// The policy requires a pre-shift check (`preshift: "required"`) and none has passed today: a banner asks for it.
     pub preshift_due: bool,
+    /// The policy says the full window needs no password (`settings_password: false`).
+    pub no_password: bool,
+    /// The admin's own password for the full window (`settings_password_hash`); empty = the built-in one.
+    pub password_hash: String,
     /// The connection to the Admin Server and what waits on this PC to be sent.
     pub link: LinkWire,
 }

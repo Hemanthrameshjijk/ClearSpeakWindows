@@ -37,12 +37,21 @@ pub struct PolicySettings {
     pub recording_disk_mb: u64,
     pub update_ring: String,
     pub show_listen_notice: bool,
+    /// The live transcript on this PC: "on" / "off" (locked) or "agent" (the agent's own switch). `None` from a
+    /// server older than these rules (which also means its `settings_password: false` is only its old default).
+    pub transcription: Option<String>,
+    /// Recording calls on this PC at all: "on" / "off" (locked) or "agent" (the agent's own switch). `recording`
+    /// above only decides whether the recordings are sent to the server.
+    pub call_recording: Option<String>,
+    /// The admin's own password for the full window ("pbkdf2-sha256$<iter>$<salt>$<hash>"); empty = the built-in one.
+    pub settings_password_hash: String,
 }
 
 impl Default for PolicySettings {
     fn default() -> Self {
         PolicySettings {
-            settings_password: false,
+            // The full window has always asked for the admin password: only a policy that says so opens it freely.
+            settings_password: true,
             can_quit: true,
             preshift: "optional".into(),
             recording: "never".into(),
@@ -52,6 +61,9 @@ impl Default for PolicySettings {
             recording_disk_mb: 2048,
             update_ring: String::new(),
             show_listen_notice: true,
+            transcription: None,
+            call_recording: None,
+            settings_password_hash: String::new(),
         }
     }
 }
@@ -60,6 +72,64 @@ impl PolicySettings {
     pub fn records(&self) -> bool {
         !self.recording.is_empty() && self.recording != "never"
     }
+
+    /// The full window opens without a password. Only a server that knows these rules may say so: an older one sent
+    /// `settings_password: false` as its default although the app always asked for the password.
+    pub fn no_password(&self) -> bool {
+        !self.settings_password && self.transcription.is_some()
+    }
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(k.map(|b| b ^ 0x36));
+    for p in parts {
+        inner.update(p);
+    }
+    let mut outer = Sha256::new();
+    outer.update(k.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// PBKDF2-HMAC-SHA256 with one 32-byte block (what Python's `hashlib.pbkdf2_hmac("sha256", ..., dklen=32)` gives).
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut u = hmac_sha256(password, &[salt, &1u32.to_be_bytes()]);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &[&u]);
+        for (o, x) in out.iter_mut().zip(u.iter()) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
+/// Checks `input` against the admin's password hash from the policy ("pbkdf2-sha256$<iter>$<salt>$<hash>", base64url
+/// without padding). `None` when `hash` is not in that form (then the built-in password applies). Pure.
+pub fn password_matches(hash: &str, input: &str) -> Option<bool> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut it = hash.split('$');
+    if it.next()? != "pbkdf2-sha256" {
+        return None;
+    }
+    let iterations: u32 = it.next()?.parse().ok().filter(|n| (1_000..=2_000_000).contains(n))?;
+    let salt = b64.decode(it.next()?).ok()?;
+    let want = b64.decode(it.next()?).ok().filter(|h| h.len() == 32)?;
+    if it.next().is_some() || salt.is_empty() {
+        return None;
+    }
+    let got = pbkdf2_sha256(input.as_bytes(), &salt, iterations);
+    // Constant-time compare.
+    Some(got.iter().zip(want.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0)
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -92,7 +162,13 @@ pub fn mode_of(text: &str) -> Mode {
 impl Policy {
     pub fn rules(&self) -> Rules {
         let m = |k: &str| self.features.get(k).map_or(Mode::Agent, |r| mode_of(&r.mode));
-        Rules { nc: m("nc"), bvc: m("bvc"), accent: m("accent") }
+        Rules {
+            nc: m("nc"),
+            bvc: m("bvc"),
+            accent: m("accent"),
+            transcript: mode_of(self.settings.transcription.as_deref().unwrap_or("agent")),
+            record: mode_of(self.settings.call_recording.as_deref().unwrap_or("agent")),
+        }
     }
 }
 
@@ -207,6 +283,13 @@ pub fn settings() -> PolicySettings {
     current().map(|p| p.settings).unwrap_or_default()
 }
 
+/// Goes up each time a new policy is saved here, so the license gate applies it at once instead of at its next pass.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Takes a policy from the server: kept when it verifies and is newer than the one held. Returns its `ver`.
 pub fn accept(text: &str) -> Option<u64> {
     let anchor = anchor_now()?;
@@ -219,8 +302,17 @@ pub fn accept(text: &str) -> Option<u64> {
                 crate::log_error!("[server] could not save the policy: {e}");
                 return None;
             }
+            GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let r = p.rules();
-            crate::log_info!("[server] policy version {} in force: noise {:?}, voices {:?}, accent {:?}", p.ver, r.nc, r.bvc, r.accent);
+            crate::log_info!(
+                "[server] policy version {} in force: noise {:?}, voices {:?}, accent {:?}, transcript {:?}, recording {:?}",
+                p.ver,
+                r.nc,
+                r.bvc,
+                r.accent,
+                r.transcript,
+                r.record
+            );
             Some(p.ver)
         }
         Err(Rejected::Older) => held.map(|h| h.ver),
@@ -263,7 +355,7 @@ pub(crate) mod tests {
         let t = make(17, "dev1", r#"{"nc":{"mode":"agent","default":true},"bvc":{"mode":"on"},"accent":{"mode":"off"}}"#, &SECRET);
         let p = verify(&t, &anchor()).unwrap();
         assert_eq!(p.ver, 17);
-        assert_eq!(p.rules(), Rules { nc: Mode::Agent, bvc: Mode::On, accent: Mode::Off });
+        assert_eq!(p.rules(), Rules { nc: Mode::Agent, bvc: Mode::On, accent: Mode::Off, ..Default::default() });
         assert_eq!(p.features["nc"].default, Some(true));
         assert!(p.settings.records());
         assert_eq!(p.settings.outbox_mb, 10);
@@ -279,6 +371,37 @@ pub(crate) mod tests {
         let good = make(17, "dev1", r#"{"accent":{"mode":"off"}}"#, &SECRET);
         let edited = good.replacen('.', ".x", 1);
         assert!(verify(&edited, &anchor()).is_err());
+    }
+
+    #[test]
+    fn pbkdf2_matches_the_rfc_vector_and_python() {
+        let want = "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a";
+        let got: String = pbkdf2_sha256(b"password", b"salt", 4096).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got, want);
+        // Made by hashlib.pbkdf2_hmac, as the Admin Server stores it.
+        let h = "pbkdf2-sha256$1000$MDEyMzQ1Njc4OWFiY2RlZg$DLVY3VnF6r-cnIydSdx5k1tkmszjc6t87lXSR7APuz4";
+        assert_eq!(password_matches(h, "Shift-Lead#2026"), Some(true));
+        assert_eq!(password_matches(h, "shift-lead#2026"), Some(false));
+        assert_eq!(password_matches(h, ""), Some(false));
+        assert_eq!(password_matches("", "x"), None, "no hash: the built-in password applies");
+        assert_eq!(password_matches("sha1$1000$a$b", "x"), None);
+        assert_eq!(password_matches("pbkdf2-sha256$10$MDEy$DLVY", "x"), None, "too few rounds or a short hash is refused");
+    }
+
+    #[test]
+    fn transcript_and_recording_rules_come_from_the_settings() {
+        let body = r#"{"v":1,"org":"org1","uid":"u1","dev":"dev1","ver":3,"features":{},"settings":{"transcription":"off","call_recording":"on"}}"#;
+        let p = verify(&license::token::sign_bytes(PREFIX, body.as_bytes(), &SECRET), &anchor()).unwrap();
+        let r = p.rules();
+        assert_eq!((r.transcript, r.record), (Mode::Off, Mode::On));
+        assert!(p.settings.settings_password && !p.settings.no_password(), "a policy without the field keeps the password");
+        let open = r#"{"v":1,"org":"org1","uid":"u1","dev":"dev1","ver":4,"settings":{"settings_password":false,"transcription":"agent"}}"#;
+        assert!(verify(&license::token::sign_bytes(PREFIX, open.as_bytes(), &SECRET), &anchor()).unwrap().settings.no_password());
+        let old = r#"{"v":1,"org":"org1","uid":"u1","dev":"dev1","ver":5,"settings":{"settings_password":false}}"#;
+        let old = verify(&license::token::sign_bytes(PREFIX, old.as_bytes(), &SECRET), &anchor()).unwrap();
+        assert!(!old.settings.no_password(), "an older server's default does not open the window");
+        let none = verify(&make(1, "dev1", "{}", &SECRET), &anchor()).unwrap().rules();
+        assert_eq!((none.transcript, none.record), (Mode::Agent, Mode::Agent), "older servers: the agent's choice");
     }
 
     #[test]

@@ -111,6 +111,14 @@ pub struct Reply {
     /// Whether this PC may still use ClearSpeak (an older server sends nothing: allowed).
     #[serde(default)]
     pub access: Option<Access>,
+    /// How soon to send the next heartbeat, in seconds (an older server sends nothing: every 30 s).
+    #[serde(default)]
+    pub next_s: Option<u64>,
+}
+
+/// The wait the server asks for, kept between 5 s and 5 min. Pure.
+pub fn next_wait(next_s: Option<u64>) -> Duration {
+    next_s.map_or(EVERY, |s| Duration::from_secs(s.clamp(5, 300)))
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
@@ -265,8 +273,13 @@ fn beat(client: &super::client::Client, state: &EngineState, frames_before: Opti
         return EVERY;
     }
     if r.policy_ver > policy_ver {
-        super::link::request_policy();
+        // Fetched here at once (the admin is waiting to see it take effect); the link thread retries if this fails.
+        match super::policy::fetch(client) {
+            Ok(Some(v)) if v >= r.policy_ver => {}
+            _ => super::link::request_policy(),
+        }
     }
+    let wait = next_wait(r.next_s);
     let (fresh, seen) = new_commands(&r.commands, &load_seen());
     if !fresh.is_empty() {
         // Remembered before running: a command that crashes the app is not run again at every start.
@@ -283,7 +296,7 @@ fn beat(client: &super::client::Client, state: &EngineState, frames_before: Opti
         super::update::offer(client, u);
     }
     super::update::tick(state.in_call);
-    EVERY
+    wait
 }
 
 /// The heartbeat thread (engine). `state` reads the engine's switches and call.
@@ -315,6 +328,14 @@ mod tests {
 
     fn cmd(id: &str) -> Command {
         Command { id: id.into(), kind: "message".into(), args: json!({"text": "hi"}) }
+    }
+
+    #[test]
+    fn the_server_sets_the_heartbeat_pace_within_limits() {
+        assert_eq!(next_wait(None), EVERY, "an older server: every 30 s as before");
+        assert_eq!(next_wait(Some(10)), Duration::from_secs(10));
+        assert_eq!(next_wait(Some(0)), Duration::from_secs(5));
+        assert_eq!(next_wait(Some(100_000)), Duration::from_secs(300));
     }
 
     #[test]
