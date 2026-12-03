@@ -334,6 +334,8 @@ enum Screen {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// A scrollable moved: the next frame is painted whole (see [`repaint`]).
+    Scrolled,
     /// The window was closed: end the process at once (see `update`).
     WindowClosed,
     ToggleMicNoise(bool),
@@ -694,9 +696,48 @@ fn next_seq(seq: &AtomicU64) -> u64 {
 /// Top-level dispatch: routes to whichever screen is currently active, and
 /// handles the one-way `Setup -> Main` transition when `update_setup`
 /// reports the user is done with the setup screen.
+/// Whole-window repaints for PCs that draw in software.
+///
+/// Without a graphics driver iced can use (old Intel HD drivers, many RustDesk PCs) iced 0.14 draws with tiny-skia
+/// and repaints only the parts of the window it thinks changed. While scrolling it misses some, so pieces of the
+/// old position stay on screen (text drawn twice, cut-off cards, stripes) until something else repaints them.
+/// tiny-skia repaints the whole window whenever the window's background colour differs from the last frame's, so
+/// each scroll (and every 2 s, to clear anything left over) moves the background by a step far below what a screen
+/// can show. The GPU renderer repaints everything every frame anyway; there this changes nothing.
+pub mod repaint {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    static GEN: AtomicU32 = AtomicU32::new(0);
+    static TICKS: AtomicU32 = AtomicU32::new(0);
+
+    /// Each 250 ms tick: every 8th (2 s) paints the window whole.
+    pub fn tick() {
+        if TICKS.fetch_add(1, Relaxed) % 8 == 7 {
+            whole();
+        }
+    }
+
+    /// The next frame is painted whole.
+    pub fn whole() {
+        GEN.fetch_add(1, Relaxed);
+    }
+
+    /// `c` moved by an invisible step that is different for each [`whole`] (at most 0.0001; one screen step is
+    /// 0.0039). Pure apart from reading the counter.
+    pub fn nudge(c: iced::Color) -> iced::Color {
+        let step = (GEN.load(Relaxed) % 1000) as f32 * 1e-7;
+        iced::Color { b: if c.b > 0.5 { c.b - step } else { c.b + step }, ..c }
+    }
+}
+
 fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
+    if matches!(message, Message::Scrolled) {
+        repaint::whole();
+        return iced::Task::none();
+    }
     // Another launch of the window (tray "Open", the Start menu) asks this one to come to the front.
     if matches!(message, Message::Tick) {
+        repaint::tick();
         if let Screen::Main(state) = screen {
             let mut tasks = Vec::new();
             // Opened from the tray as the quick panel: put it by the tray (bottom-right), once.
@@ -1001,7 +1042,7 @@ fn refresh_alerts(state: &mut MainState) {
         }
     }
     input.cpu_struggling = state.show_low_cpu_suggestion;
-    if state.settings.exposure_meter_on && state.settings.call_audio_on {
+    if tabs::exposure_now(state) && tabs::call_audio_now(state) {
         input.exposure_pct = Some(h.exposure.dose_pct.load());
     }
     input.license_needed =
@@ -1046,6 +1087,18 @@ fn blocked_by_policy(state: &MainState, message: &Message) -> bool {
         // Locked on or off by the admin: the agent's switch does nothing (it is greyed out anyway).
         Message::ToggleTranscript(_) => rules.transcript != crate::license_gate::Mode::Agent,
         Message::ToggleRecordCalls(_) => rules.record != crate::license_gate::Mode::Agent,
+        // The speaker side and the recording choices the admin sets.
+        Message::ToggleCallAudio(_) => rules.call_audio != crate::license_gate::Mode::Agent,
+        // Picking a source switches call audio on: not while the admin keeps it off.
+        Message::SelectSpeakerSource(_) => rules.call_audio == crate::license_gate::Mode::Off,
+        Message::ToggleSpeakerNoise(_) => rules.speaker_noise != crate::license_gate::Mode::Agent,
+        Message::ToggleSpeakerBvc(_) | Message::SelectSpeakerBvcBackend(_) => rules.speaker_bvc != crate::license_gate::Mode::Agent,
+        Message::ToggleSpeakerStudio(_) => rules.speaker_studio != crate::license_gate::Mode::Agent,
+        Message::ToggleEchoCancel(_) => rules.echo_cancel != crate::license_gate::Mode::Agent,
+        Message::ToggleShockGuard(_) => rules.shock_guard != crate::license_gate::Mode::Agent,
+        Message::ToggleExposureMeter(_) => rules.exposure_meter != crate::license_gate::Mode::Agent,
+        Message::SelectRecordMethod(_) => state.handles.server().record_method.is_some(),
+        Message::SelectTranscriptKeep(_) => state.handles.server().keep_days > 0,
         Message::ToggleMicNoise(false) => f.nc,
         Message::ToggleMicBvc(false) => f.bvc,
         Message::ToggleCancelNoise(false) => f.nc || f.bvc,
@@ -1075,6 +1128,7 @@ fn update_main(state: &mut MainState, message: Message) {
         return;
     }
     match message {
+        Message::Scrolled => repaint::whole(), // handled in `update`; here only for completeness
         Message::Tick => {
             // The Call recording tab's list: re-read every 3 s while it is shown (a small folder listing).
             if state.tab == Tab::Recording && !state.settings.compact_mode && state.recordings_read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
@@ -2181,7 +2235,7 @@ fn view_setup(setup: &SetupState) -> Element<'_, Message> {
     .spacing(16)
     .padding(20);
 
-    scrollable(content).into()
+    scrollable(content).on_scroll(|_| Message::Scrolled).into()
 }
 
 fn view(screen: &Screen) -> Element<'_, Message> {
@@ -2286,7 +2340,7 @@ pub fn run(initial: Initial) -> iced::Result {
         let compact = matches!(screen, Screen::Main(state) if state.settings.compact_mode);
         iced::theme::Style {
             // The collapsed bar draws its own rounded background; the window behind it must be see-through.
-            background_color: if compact { Color::TRANSPARENT } else { palette.background },
+            background_color: repaint::nudge(if compact { Color::TRANSPARENT } else { palette.background }),
             text_color: palette.text,
         }
     })

@@ -233,7 +233,7 @@ impl AutoRecord {
             self.password_checked = true;
             protect_vicidial_password(host);
         }
-        let method = settings.record_method;
+        let method = crate::server_link::live().record_method.unwrap_or(settings.record_method);
         self.vicidial.set_config(if method == METHOD_API { crate::vicidial::Config::from_settings(settings) } else { None });
         self.screen.set_on(method == METHOD_SCREEN);
         let state = match method {
@@ -276,7 +276,10 @@ impl AutoRecord {
             crate::log_info!("[call] automatic call recording: {}", if on { "on" } else { "off" });
         }
         use crate::call_session::{METHOD_API, METHOD_SCREEN};
-        let method = settings.record_method;
+        let live = crate::server_link::live();
+        // The Admin Server may set how calls are found and which sides the file keeps.
+        let method = live.record_method.unwrap_or(settings.record_method);
+        h.recorder.set_sides(live.record_sides);
         if self.method != Some(method) {
             // Changed mid-call: the new method's signals cannot end a call the old one started, so end it now.
             if self.method.is_some() {
@@ -1136,6 +1139,10 @@ pub fn run_engine() {
             let mut before: Option<crate::license_gate::Allowed> = None;
             // The transcript lock at the previous check (to give the agent's own switch back when it is lifted).
             let mut transcript_lock = crate::license_gate::Mode::Agent;
+            // The speaker-side locks seen last pass (a lock lifted goes back to the agent's switches), and when the admin's
+            // keep-days cleanup last ran.
+            let mut prev_rules = crate::license_gate::Rules::default();
+            let mut cleaned: Option<std::time::Instant> = None;
             let mut policy_seen = crate::server_link::policy::generation();
             loop {
                 // Every 5 s, and at once (within a second) when a new policy arrives from the Admin Server.
@@ -1192,6 +1199,27 @@ pub fn run_engine() {
                     if rules.transcript != transcript_lock {
                         crate::log_info!("[server] live transcript: {:?} by the admin's rules", rules.transcript);
                         transcript_lock = rules.transcript;
+                    }
+                }
+                // The speaker (call audio) side, when the Admin Server locks its switches.
+                crate::license_gate::apply_speaker_locks(&host.handles, &rules, &prev_rules, allowed, &settings);
+                if rules.call_audio != prev_rules.call_audio {
+                    let on = crate::license_gate::locked_or(rules.call_audio, settings.call_audio_on);
+                    crate::log_info!("[server] call audio: {:?} by the admin's rules ({})", rules.call_audio, if on { "on" } else { "off" });
+                    // Starting or stopping the speaker path can take a moment: never on this thread.
+                    let source = if on { settings.virtual_speaker_source_id.clone() } else { None };
+                    let switcher = host.handles.device_switcher.clone();
+                    let _ = thread::Builder::new().name("clearspeak-call-audio-lock".into()).spawn(move || switcher.set_virtual_speaker_source(source));
+                }
+                prev_rules = rules;
+                // The admin's keep-days for recordings and transcripts on this PC: checked every hour.
+                let admin_days = crate::server_link::live().keep_days;
+                if admin_days > 0 && cleaned.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
+                    cleaned = Some(std::time::Instant::now());
+                    let dir = crate::setup::app_data_dir().join("transcripts");
+                    let gone = crate::transcript_files::delete_older_than(&dir, admin_days, std::time::SystemTime::now());
+                    if gone > 0 {
+                        crate::log_info!("[transcript] deleted {gone} saved call file(s) older than {admin_days} days (the admin's rule)");
                     }
                 }
                 // The first policy on this PC: its defaults for the agent's own switches (once).

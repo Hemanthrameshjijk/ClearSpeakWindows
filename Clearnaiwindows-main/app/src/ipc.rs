@@ -203,6 +203,12 @@ pub struct ServerWire {
     pub password_hash: String,
     /// The connection to the Admin Server and what waits on this PC to be sent.
     pub link: LinkWire,
+    /// What a recorded call keeps (`call_recorder::SIDES_*`; 0 = both sides).
+    pub record_sides: u8,
+    /// How calls are found, when the admin sets it (`call_session::METHOD_*`); `None` = the agent's choice.
+    pub record_method: Option<u8>,
+    /// Days recordings and transcripts stay on the PC, when the admin sets it; 0 = the PC's own setting.
+    pub keep_days: u32,
 }
 
 /// How the link to the Admin Server is doing (`server_link::conn`).

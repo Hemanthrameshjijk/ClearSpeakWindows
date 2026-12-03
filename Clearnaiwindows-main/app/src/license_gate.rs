@@ -46,6 +46,14 @@ pub struct Rules {
     pub accent: Mode,
     pub transcript: Mode,
     pub record: Mode,
+    /// The speaker (call audio) side: the whole path, its stages and the hearing protection.
+    pub call_audio: Mode,
+    pub speaker_noise: Mode,
+    pub speaker_bvc: Mode,
+    pub speaker_studio: Mode,
+    pub echo_cancel: Mode,
+    pub shock_guard: Mode,
+    pub exposure_meter: Mode,
 }
 
 /// What a locked-or-not switch is now: the admin's lock, else the agent's own choice. Pure.
@@ -158,6 +166,43 @@ pub fn restore(h: &crate::shared::EngineHandles, before: Allowed, now: Allowed, 
     }
     if now.accent && !before.accent {
         h.accent.set_voice(s.accent_effective_voice());
+    }
+}
+
+/// The speaker-side switches as the admin's locks leave them: locked on or off, else the agent's own. Speaker noise and
+/// speaker voices also need their licensed feature (`allowed`) and voices a model that can run. Pure.
+pub fn speaker_wanted(rules: &Rules, allowed: Allowed, s: &Settings, spk_bvc_ok: bool) -> [bool; 5] {
+    [
+        locked_or(rules.echo_cancel, s.echo_cancel_on),
+        allowed.nc && locked_or(rules.speaker_noise, s.speaker_noise_on),
+        allowed.bvc && spk_bvc_ok && locked_or(rules.speaker_bvc, s.speaker_bvc_on),
+        locked_or(rules.speaker_studio, s.speaker_studio_on),
+        locked_or(rules.shock_guard, s.speaker_shock_guard_on),
+    ]
+}
+
+/// Applies the admin's speaker-side locks (engine). A locked switch is set every pass; when a lock is lifted
+/// (`prev` locked, now the agent's) the switch goes back to the agent's own setting. Unlocked switches are left alone.
+pub fn apply_speaker_locks(h: &crate::shared::EngineHandles, rules: &Rules, prev: &Rules, allowed: Allowed, s: &Settings) {
+    use tse_engine::SpeakerBvcBackend;
+    let spk_ok = match SpeakerBvcBackend::from_index(s.speaker_bvc_backend) {
+        SpeakerBvcBackend::Off => false,
+        SpeakerBvcBackend::Hush => h.speaker_bvc_available,
+        SpeakerBvcBackend::DeepFilter => h.speaker_deep_filter_available,
+    };
+    let want = speaker_wanted(rules, allowed, s, spk_ok);
+    let modes = [
+        (rules.echo_cancel, prev.echo_cancel),
+        (rules.speaker_noise, prev.speaker_noise),
+        (rules.speaker_bvc, prev.speaker_bvc),
+        (rules.speaker_studio, prev.speaker_studio),
+        (rules.shock_guard, prev.shock_guard),
+    ];
+    let toggles = [&h.echo_cancel, &h.speaker_noise, &h.speaker_bvc, &h.speaker_studio, &h.speaker_shock_guard];
+    for ((now, before), (t, w)) in modes.iter().zip(toggles.iter().zip(want)) {
+        if (*now != Mode::Agent || *before != Mode::Agent) && t.is_on() != w {
+            t.set(w);
+        }
     }
 }
 

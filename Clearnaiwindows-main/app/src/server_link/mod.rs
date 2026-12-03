@@ -127,6 +127,7 @@ pub fn rules_now() -> crate::license_gate::Rules {
     let preshift_due = s.preshift == "required" && !crate::voice_test::preshift_passed_today();
     crate::tray::set_quit_allowed(!no_quit);
     let no_password = s.no_password();
+    let (record_sides, record_method, keep_days) = (s.sides(), s.method(), s.keep_days);
     let password_hash = s.settings_password_hash;
     let l = live();
     if l.rules != rules
@@ -135,6 +136,9 @@ pub fn rules_now() -> crate::license_gate::Rules {
         || l.preshift_due != preshift_due
         || l.no_password != no_password
         || l.password_hash != password_hash
+        || l.record_sides != record_sides
+        || l.record_method != record_method
+        || l.keep_days != keep_days
     {
         update_live(|l| {
             l.rules = rules;
@@ -143,6 +147,9 @@ pub fn rules_now() -> crate::license_gate::Rules {
             l.preshift_due = preshift_due;
             l.no_password = no_password;
             l.password_hash = password_hash;
+            l.record_sides = record_sides;
+            l.record_method = record_method;
+            l.keep_days = keep_days;
         });
     }
     rules

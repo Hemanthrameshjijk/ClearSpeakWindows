@@ -14,7 +14,7 @@ use accent_onnx::causal_resampler::CausalDownsampler3x;
 use dsp_core::{Consumer, Producer, RingBuffer, FRAME_SAMPLES};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,24 @@ pub const VOICED_FRAMES_MIN: u32 = 20;
 
 const AGENT: usize = 0;
 const CALLER: usize = 1;
+
+/// Which sides go into the saved file (the admin's "What is recorded"). The file stays stereo, agent left and caller
+/// right, so players, uploads and the server read it as before; a side left out is silence.
+pub const SIDES_BOTH: u8 = 0;
+pub const SIDES_AGENT: u8 = 1;
+pub const SIDES_CALLER: u8 = 2;
+
+/// `pairs` with the side left out silenced. Pure.
+fn keep_sides(pairs: &mut [[i16; 2]], sides: u8) {
+    let drop = match sides {
+        SIDES_AGENT => CALLER,
+        SIDES_CALLER => AGENT,
+        _ => return,
+    };
+    for p in pairs.iter_mut() {
+        p[drop] = 0;
+    }
+}
 
 enum Cmd {
     /// The file, and how many seconds from before the call was recognised go first.
@@ -75,6 +93,8 @@ struct Shared {
     /// since [`CallRecorder::take_voice`] last asked.
     frames: [AtomicU32; 2],
     voiced: [AtomicU32; 2],
+    /// [`SIDES_BOTH`], [`SIDES_AGENT`] or [`SIDES_CALLER`]: what the file keeps (live listen always hears both).
+    sides: AtomicU8,
 }
 
 fn new_shared() -> Shared {
@@ -90,6 +110,7 @@ fn new_shared() -> Shared {
         started: Instant::now(),
         frames: [AtomicU32::new(0), AtomicU32::new(0)],
         voiced: [AtomicU32::new(0), AtomicU32::new(0)],
+        sides: AtomicU8::new(SIDES_BOTH),
     }
 }
 
@@ -159,6 +180,11 @@ impl CallRecorder {
 
     pub fn armed(&self) -> bool {
         self.0.armed.load(Relaxed)
+    }
+
+    /// Which sides the saved file keeps from now on ([`SIDES_BOTH`], [`SIDES_AGENT`], [`SIDES_CALLER`]).
+    pub fn set_sides(&self, sides: u8) {
+        self.0.sides.store(sides, Relaxed);
     }
 
     /// Live listen on or off. Off drops what was not taken yet.
@@ -310,6 +336,8 @@ fn writer(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2]) {
                 l.drain(..over);
             }
         }
+        let mut pairs = pairs;
+        keep_sides(&mut pairs, sh.sides.load(Relaxed));
         if let Err(e) = core.write_pairs(pairs) {
             crate::log_info!("[call] writing the recording failed, it stops here: {e}");
             core.file = None;
@@ -499,6 +527,18 @@ mod tests {
 
     fn tmp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("clearspeak-rec-{tag}-{}.wav", std::process::id()))
+    }
+
+    #[test]
+    fn the_admin_can_keep_one_side_only() {
+        let mut p = vec![[100, 200], [-5, 7]];
+        keep_sides(&mut p, SIDES_BOTH);
+        assert_eq!(p, vec![[100, 200], [-5, 7]]);
+        keep_sides(&mut p, SIDES_AGENT);
+        assert_eq!(p, vec![[100, 0], [-5, 0]], "agent only: the caller is silence");
+        let mut p = vec![[100, 200]];
+        keep_sides(&mut p, SIDES_CALLER);
+        assert_eq!(p, vec![[0, 200]], "caller only: the agent is silence");
     }
 
     #[test]

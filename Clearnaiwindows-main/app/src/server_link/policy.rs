@@ -47,6 +47,22 @@ pub struct PolicySettings {
     pub call_recording: Option<String>,
     /// The admin's own password for the full window ("pbkdf2-sha256$<iter>$<salt>$<hash>"); empty = the built-in one.
     pub settings_password_hash: String,
+    /// The speaker (call audio) side, each "on" / "off" (locked) or "agent" (the agent's own switch); `None` from a
+    /// server older than these rules. `call_audio` is the whole speaker path; the others are its stages and the
+    /// hearing protection.
+    pub call_audio: Option<String>,
+    pub speaker_noise: Option<String>,
+    pub speaker_bvc: Option<String>,
+    pub speaker_studio: Option<String>,
+    pub echo_cancel: Option<String>,
+    pub shock_guard: Option<String>,
+    pub exposure_meter: Option<String>,
+    /// What a recorded call keeps: "both" (default), "agent" or "caller".
+    pub record_sides: String,
+    /// How calls are found for recording: "agent" (the agent's choice, default), "screen", "voice", "api", "eyebeam".
+    pub record_method: String,
+    /// Days recordings and transcripts stay on the PC; 0 = the PC's own setting.
+    pub keep_days: u32,
 }
 
 impl Default for PolicySettings {
@@ -66,6 +82,16 @@ impl Default for PolicySettings {
             transcription: None,
             call_recording: None,
             settings_password_hash: String::new(),
+            call_audio: None,
+            speaker_noise: None,
+            speaker_bvc: None,
+            speaker_studio: None,
+            echo_cancel: None,
+            shock_guard: None,
+            exposure_meter: None,
+            record_sides: "both".into(),
+            record_method: "agent".into(),
+            keep_days: 0,
         }
     }
 }
@@ -79,6 +105,32 @@ impl PolicySettings {
     /// `settings_password: false` as its default although the app always asked for the password.
     pub fn no_password(&self) -> bool {
         !self.settings_password && self.transcription.is_some()
+    }
+
+    /// The recorder's sides (`call_recorder::SIDES_*`). Pure.
+    pub fn sides(&self) -> u8 {
+        match self.record_sides.as_str() {
+            "agent" => crate::call_recorder::SIDES_AGENT,
+            "caller" => crate::call_recorder::SIDES_CALLER,
+            _ => crate::call_recorder::SIDES_BOTH,
+        }
+    }
+
+    /// The method the admin sets (`call_session::METHOD_*`), or `None` for the agent's own choice. Pure.
+    pub fn method(&self) -> Option<u8> {
+        use crate::call_session::{METHOD_API, METHOD_EYEBEAM, METHOD_SCREEN, METHOD_VOICE};
+        match self.record_method.as_str() {
+            "screen" => Some(METHOD_SCREEN),
+            "voice" => Some(METHOD_VOICE),
+            "api" => Some(METHOD_API),
+            "eyebeam" => Some(METHOD_EYEBEAM),
+            _ => None,
+        }
+    }
+
+    /// Days to keep recordings and transcripts: the admin's, else `own` (the PC's setting). Pure.
+    pub fn keep_days_or(&self, own: u32) -> u32 {
+        if self.keep_days > 0 { self.keep_days } else { own }
     }
 }
 
@@ -161,6 +213,10 @@ pub fn mode_of(text: &str) -> Mode {
     }
 }
 
+fn lock(v: &Option<String>) -> Mode {
+    mode_of(v.as_deref().unwrap_or("agent"))
+}
+
 impl Policy {
     pub fn rules(&self) -> Rules {
         let m = |k: &str| self.features.get(k).map_or(Mode::Agent, |r| mode_of(&r.mode));
@@ -170,6 +226,13 @@ impl Policy {
             accent: m("accent"),
             transcript: mode_of(self.settings.transcription.as_deref().unwrap_or("agent")),
             record: mode_of(self.settings.call_recording.as_deref().unwrap_or("agent")),
+            call_audio: lock(&self.settings.call_audio),
+            speaker_noise: lock(&self.settings.speaker_noise),
+            speaker_bvc: lock(&self.settings.speaker_bvc),
+            speaker_studio: lock(&self.settings.speaker_studio),
+            echo_cancel: lock(&self.settings.echo_cancel),
+            shock_guard: lock(&self.settings.shock_guard),
+            exposure_meter: lock(&self.settings.exposure_meter),
         }
     }
 }
@@ -404,6 +467,22 @@ pub(crate) mod tests {
         assert!(!old.settings.no_password(), "an older server's default does not open the window");
         let none = verify(&make(1, "dev1", "{}", &SECRET), &anchor()).unwrap().rules();
         assert_eq!((none.transcript, none.record), (Mode::Agent, Mode::Agent), "older servers: the agent's choice");
+    }
+
+    #[test]
+    fn speaker_and_recording_rules_come_from_the_settings() {
+        let body = r#"{"v":1,"org":"org1","uid":"u1","dev":"dev1","ver":3,"settings":{"call_audio":"on","speaker_noise":"off","speaker_bvc":"agent","shock_guard":"on","exposure_meter":"off","echo_cancel":"on","speaker_studio":"off","record_sides":"agent","record_method":"screen","keep_days":14}}"#;
+        let p = verify(&license::token::sign_bytes(PREFIX, body.as_bytes(), &SECRET), &anchor()).unwrap();
+        let r = p.rules();
+        assert_eq!((r.call_audio, r.speaker_noise, r.speaker_bvc), (Mode::On, Mode::Off, Mode::Agent));
+        assert_eq!((r.shock_guard, r.exposure_meter, r.echo_cancel, r.speaker_studio), (Mode::On, Mode::Off, Mode::On, Mode::Off));
+        assert_eq!(p.settings.sides(), crate::call_recorder::SIDES_AGENT);
+        assert_eq!(p.settings.method(), Some(crate::call_session::METHOD_SCREEN));
+        assert_eq!((p.settings.keep_days_or(30), p.settings.keep_days_or(0)), (14, 14));
+        let none = verify(&make(1, "dev1", "{}", &SECRET), &anchor()).unwrap();
+        let r = none.rules();
+        assert_eq!((r.call_audio, r.speaker_noise, r.shock_guard), (Mode::Agent, Mode::Agent, Mode::Agent), "older servers: as today");
+        assert_eq!((none.settings.sides(), none.settings.method(), none.settings.keep_days_or(30)), (crate::call_recorder::SIDES_BOTH, None, 30));
     }
 
     #[test]

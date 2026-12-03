@@ -108,14 +108,24 @@ fn any_mic_stage_on(state: &MainState) -> bool {
     h.mic_noise.is_on() || h.mic_bvc.is_on() || h.mic_voice_gate.is_on() || h.mic_studio.is_on() || state.settings.accent_on
 }
 
+/// Call audio as it is now: locked on or off by the admin, else the agent's switch.
+pub fn call_audio_now(state: &MainState) -> bool {
+    crate::license_gate::locked_or(state.handles.server().rules.call_audio, state.settings.call_audio_on)
+}
+
+/// The listening-exposure display as it is now: locked by the admin, else the agent's switch.
+pub fn exposure_now(state: &MainState) -> bool {
+    crate::license_gate::locked_or(state.handles.server().rules.exposure_meter, state.settings.exposure_meter_on)
+}
+
 /// The call-audio path is switched on and has a source to listen to.
 fn speaker_ready(state: &MainState) -> bool {
-    state.settings.call_audio_on && state.settings.virtual_speaker_source_id.is_some()
+    call_audio_now(state) && state.settings.virtual_speaker_source_id.is_some()
 }
 
 pub fn current_chip(state: &MainState) -> StatusChip {
     // Call audio switched off on purpose is not a problem, so it never shows "Call audio not set up".
-    ui_logic::status_chip(state.handles.mic_master_enabled.is_on(), any_mic_stage_on(state), !state.settings.call_audio_on || speaker_ready(state))
+    ui_logic::status_chip(state.handles.mic_master_enabled.is_on(), any_mic_stage_on(state), !call_audio_now(state) || speaker_ready(state))
 }
 
 fn mic_snapshot(state: &MainState) -> MicSnapshot {
@@ -129,7 +139,7 @@ fn mic_snapshot(state: &MainState) -> MicSnapshot {
         bvc_backend: BvcBackend::from_index(h.bvc_backend.load()).name(),
         echo: h.echo_cancel.is_on(),
         transcript: state.settings.transcript_on,
-        call_audio: state.settings.call_audio_on,
+        call_audio: call_audio_now(state),
         call_cleaning: h.speaker_noise.is_on() || h.speaker_bvc.is_on() || h.speaker_studio.is_on(),
         monitor: h.monitor.is_on(),
         nc_allowed: allowed(state).nc,
@@ -329,6 +339,37 @@ fn locked_row<'a>(state: &MainState, title: &'a str) -> Element<'a, Message> {
     .spacing(16)
     .align_y(iced::Alignment::Center);
     tip(row_el.into(), why, state.settings.theme_dark)
+}
+
+/// `setting_row` for a switch the admin may lock: locked, it shows the admin's value, greyed, with why.
+fn admin_row<'a>(
+    state: &MainState,
+    mode: crate::license_gate::Mode,
+    title: &'a str,
+    desc: Option<&'a str>,
+    on: bool,
+    msg: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    use crate::license_gate::Mode;
+    let why = match mode {
+        Mode::Agent => return setting_row(state, title, desc, on, msg),
+        Mode::On => "Kept on by your admin",
+        Mode::Off => "Switched off by your admin",
+    };
+    let t = style::tokens_for(state.settings.theme_dark);
+    row![
+        column![text(title).size(15).color(t.muted), text(why).size(13).color(t.muted)].spacing(4).width(Length::Fill),
+        toggler(mode == Mode::On).size(24).style(style::toggle),
+    ]
+    .spacing(16)
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
+/// The call-audio on/off switch: inert while the admin locks it.
+fn call_audio_toggle<'a>(state: &MainState, size: f32) -> Element<'a, Message> {
+    let open = state.handles.server().rules.call_audio == crate::license_gate::Mode::Agent;
+    toggler(call_audio_now(state)).on_toggle_maybe(open.then_some(Message::ToggleCallAudio)).size(size).style(style::toggle).into()
 }
 
 /// `setting_row` when the license allows it, `locked_row` otherwise.
@@ -641,7 +682,7 @@ pub fn needs_sign_in(state: &MainState) -> bool {
 pub fn view_sign_in(state: &MainState) -> Element<'_, Message> {
     let dark = state.settings.theme_dark;
     let page = column![logo_with_wordmark(dark, 34.0), sign_in_form(state, false)].spacing(18).max_width(600);
-    scrollable(container(page).padding(32).width(Length::Fill).center_x(Length::Fill)).into()
+    scrollable(container(page).padding(32).width(Length::Fill).center_x(Length::Fill)).on_scroll(|_| Message::Scrolled).into()
 }
 
 /// Title, steps, Device Code with Copy, license box, Sign in and Import: the full sign-in page and, `small`, the card.
@@ -825,7 +866,7 @@ fn status_dot_label<'a>(label: &'a str, dot: Color, ink: Color) -> Element<'a, M
 fn top_bar(state: &MainState) -> Element<'_, Message> {
     let dark = state.settings.theme_dark;
     let t = style::tokens_for(dark);
-    let left = if !state.settings.call_audio_on {
+    let left = if !call_audio_now(state) {
         chip("Call audio off", ChipKind::Off, dark)
     } else if speaker_ready(state) {
         chip("Call audio ready", ChipKind::Ok, dark)
@@ -1028,7 +1069,7 @@ fn wide_layout(state: &MainState, grid: bool, win_w: f32, win_h: f32) -> Element
     ]
     .spacing(6);
     // Short windows: the navigation scrolls, Help center / Dark mode / Profile never leave the screen.
-    let sidebar = container(column![scrollable(top).height(Length::Fill), bottom].spacing(8))
+    let sidebar = container(column![scrollable(top).height(Length::Fill).on_scroll(|_| Message::Scrolled), bottom].spacing(8))
         .padding([16, 14])
         .width(Length::Fixed(254.0))
         .height(Length::Fill)
@@ -1047,7 +1088,7 @@ fn wide_layout(state: &MainState, grid: bool, win_w: f32, win_h: f32) -> Element
     let page = column![header, alert_banner(state), tab_body(state, grid, win_w), warning_banner(state)].spacing(22).padding([30, 30]);
     row![
         sidebar,
-        column![top_bar(state), scrollable(page).width(Length::Fill).height(Length::Fill), status_bar(state)].width(Length::Fill).height(Length::Fill),
+        column![top_bar(state), scrollable(page).width(Length::Fill).height(Length::Fill).on_scroll(|_| Message::Scrolled), status_bar(state)].width(Length::Fill).height(Length::Fill),
     ]
     .into()
 }
@@ -1128,10 +1169,10 @@ fn narrow_layout(state: &MainState, win_w: f32) -> Element<'_, Message> {
         header,
         alert_banner(state),
         // Sideways scrolling: on a narrow window the seven tabs never get cut off.
-        container(scrollable(tab_bar).direction(iced::widget::scrollable::Direction::Horizontal(iced::widget::scrollable::Scrollbar::new().width(3).scroller_width(3))))
+        container(scrollable(tab_bar).direction(iced::widget::scrollable::Direction::Horizontal(iced::widget::scrollable::Scrollbar::new().width(3).scroller_width(3))).on_scroll(|_| Message::Scrolled))
             .padding([0, 12]),
         iced::widget::rule::horizontal(1),
-        scrollable(column![body, warning_banner(state)].spacing(18).padding(18)).height(Length::Fill),
+        scrollable(column![body, warning_banner(state)].spacing(18).padding(18)).height(Length::Fill).on_scroll(|_| Message::Scrolled),
     ]
     .into()
 }
@@ -1303,7 +1344,7 @@ pub fn view_bar(state: &MainState) -> Element<'_, Message> {
     };
     let speaker_dot = if speaker_ready(state) {
         green
-    } else if !state.settings.call_audio_on {
+    } else if !call_audio_now(state) {
         tk.muted
     } else {
         orange
@@ -1336,7 +1377,7 @@ pub fn view_bar(state: &MainState) -> Element<'_, Message> {
             with_dot(icons::SPEAKER, speaker_dot),
             if speaker_ready(state) {
                 "Call audio: ready"
-            } else if !state.settings.call_audio_on {
+            } else if !call_audio_now(state) {
                 "Call audio: off"
             } else {
                 "Call audio: needs a second virtual cable"
@@ -1607,7 +1648,7 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
             } else {
                 column![profile_row, voice, calls, test_voice, refresh].spacing(12)
             };
-            if state.settings.exposure_meter_on && state.settings.call_audio_on {
+            if exposure_now(state) && call_audio_now(state) {
                 body = body.push(exposure_text(state, 12.0));
             }
             if h.perf_step.load() > 0 {
@@ -1617,7 +1658,7 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
         }
     };
 
-    let mut col = column![header, alert_banner(state), scrollable(body).height(Length::Fill)].spacing(12);
+    let mut col = column![header, alert_banner(state), scrollable(body).height(Length::Fill).on_scroll(|_| Message::Scrolled)].spacing(12);
     if state.password.is_none() {
         let muted = !h.mic_master_enabled.is_on();
         col = col.push(
@@ -1972,7 +2013,7 @@ fn home_tab(state: &MainState, wide: bool, win_w: f32) -> Element<'_, Message> {
 
     let ready = speaker_ready(state);
     let spk_enabled = h.speaker_master_enabled.is_on();
-    let call_on = state.settings.call_audio_on;
+    let call_on = call_audio_now(state);
     let spk_chip = if !call_on {
         ("Off", ChipKind::Off)
     } else if !ready {
@@ -1986,7 +2027,7 @@ fn home_tab(state: &MainState, wide: bool, win_w: f32) -> Element<'_, Message> {
     let setup_btn: Option<Element<'_, Message>> = if call_on && !ready {
         Some(icon_button(icons::SLIDERS, "Set up", Message::SelectTab(Tab::Devices), style::primary, Color::WHITE))
     } else {
-        Some(toggler(call_on).on_toggle(Message::ToggleCallAudio).size(26).style(style::toggle).into())
+        Some(call_audio_toggle(state, 26.0))
     };
     let mut spk_col = column![card_head(state, icons::PHONE, style::Accent::Amber, "Call audio", Some(chip(spk_chip.0, spk_chip.1, dark)), "What you hear from the caller", setup_btn)]
         .spacing(18);
@@ -2130,8 +2171,9 @@ fn microphone_tab(state: &MainState, _wide: bool) -> Element<'_, Message> {
     col = col.push(mic_boost_control(state, 14.0));
     col = col
         .push(setting_row(state, "Quiet nearby voices", Some("Fast. Lowers voices quieter than yours."), h.mic_voice_gate.is_on(), Message::ToggleMicVoiceGate))
-        .push(setting_row(
+        .push(admin_row(
             state,
+            state.handles.server().rules.echo_cancel,
             "Echo removal",
             Some("Removes call audio from your speakers out of your mic. Not needed with headphones."),
             h.echo_cancel.is_on(),
@@ -2176,6 +2218,8 @@ fn microphone_tab(state: &MainState, _wide: bool) -> Element<'_, Message> {
 
 fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
     let h = &state.handles;
+    // What the admin locks on this side (greyed out with a note).
+    let rules = state.handles.server().rules;
     let dark = state.settings.theme_dark;
     let t = style::tokens_for(dark);
     let selected = tse_engine::SpeakerBvcBackend::from_index(h.speaker_bvc_backend.load());
@@ -2190,7 +2234,7 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
     };
     let ready = speaker_ready(state);
     let mut col = column![].spacing(22);
-    if !state.settings.call_audio_on {
+    if !call_audio_now(state) {
         col = col.push(text("Call audio is off. Switch it on in the Devices tab to clean what you hear from the caller.").size(13).color(t.muted_strong));
     } else if !ready {
         col = col.push(text("Call audio isn't set up yet. Choose your devices in the Devices tab.").size(13).color(amber_text(dark)));
@@ -2210,7 +2254,7 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
     }
     let status_text = if ready {
         format!("Call audio: {}", status_label(state.speaker_status))
-    } else if !state.settings.call_audio_on {
+    } else if !call_audio_now(state) {
         "Call audio: Off".to_string()
     } else {
         "Call audio: Waiting for a source device".to_string()
@@ -2218,16 +2262,24 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
     col = col
         .push(row![text("\u{25CF}").size(10).color(t.success), text(status_text).size(15)].spacing(8).align_y(iced::Alignment::Center))
         .push(setting_row(state, "Call audio path enabled", None, h.speaker_master_enabled.is_on(), Message::ToggleSpeakerMasterEnabled))
-        .push(gated_row(state, allowed(state).nc, "Noise removal", None, h.speaker_noise.is_on(), Message::ToggleSpeakerNoise))
+        .push(if allowed(state).nc {
+            admin_row(state, rules.speaker_noise, "Noise removal", None, h.speaker_noise.is_on(), Message::ToggleSpeakerNoise)
+        } else {
+            locked_row(state, "Noise removal")
+        })
         // Its own switch (it used to be on only by picking a model in a list that started with "Off").
-        .push(gated_row(
-            state,
-            allowed(state).bvc,
-            "Background voice removal",
-            Some("Removes other people talking near the caller"),
-            state.settings.speaker_bvc_on,
-            Message::ToggleSpeakerBvc,
-        ));
+        .push(if allowed(state).bvc {
+            admin_row(
+                state,
+                rules.speaker_bvc,
+                "Background voice removal",
+                Some("Removes other people talking near the caller"),
+                state.settings.speaker_bvc_on,
+                Message::ToggleSpeakerBvc,
+            )
+        } else {
+            locked_row(state, "Background voice removal")
+        });
     if state.settings.speaker_bvc_on {
         col = col.push(select_row(
             state,
@@ -2264,7 +2316,7 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
         );
     }
     col = col
-        .push(setting_row(state, "Studio voice", None, h.speaker_studio.is_on(), Message::ToggleSpeakerStudio))
+        .push(admin_row(state, rules.speaker_studio, "Studio voice", None, h.speaker_studio.is_on(), Message::ToggleSpeakerStudio))
         .push(select_row(
             state,
             "Studio preset",
@@ -2279,8 +2331,9 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
             .into(),
         ));
     col = col
-        .push(setting_row(
+        .push(admin_row(
             state,
+            rules.shock_guard,
             "Loud-sound protection",
             Some(if ready {
                 "Caps screeches, tones and sudden loud sounds before they reach your ears"
@@ -2290,11 +2343,12 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
             h.speaker_shock_guard.is_on(),
             Message::ToggleShockGuard,
         ))
-        .push(setting_row(
+        .push(admin_row(
             state,
+            rules.exposure_meter,
             "Listening exposure",
             Some("Shows how much of today's safe listening limit you have used, and warns at 80%"),
-            state.settings.exposure_meter_on,
+            exposure_now(state),
             Message::ToggleExposureMeter,
         ))
         .push(select_row(
@@ -2310,7 +2364,7 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
             .style(style::select)
             .into(),
         ));
-    if state.settings.exposure_meter_on && ready {
+    if exposure_now(state) && ready {
         col = col.push(exposure_text(state, 13.0));
     }
     if !ready {
@@ -2386,7 +2440,7 @@ fn transcript_tab(state: &MainState) -> Element<'_, Message> {
         .style(style::field);
         col = col
             .push(search)
-            .push(container(scrollable(body).height(Length::Fixed(300.0)).anchor_bottom()).padding([0, 6]).width(Length::Fill))
+            .push(container(scrollable(body).height(Length::Fixed(300.0)).anchor_bottom().on_scroll(|_| Message::Scrolled)).padding([0, 6]).width(Length::Fill))
             .push(
                 row![
                     icon_button(icons::COPY, "Copy", Message::CopyTranscript, style::primary, Color::WHITE),
@@ -2401,14 +2455,21 @@ fn transcript_tab(state: &MainState) -> Element<'_, Message> {
     // Saved files: how long to keep them, and delete them all (works with the transcript on or off).
     {
         use crate::transcript_files::{keep_name, KEEP_NAMES};
+        let admin_days = state.handles.server().keep_days;
+        let keep: Element<'_, Message> = if admin_days > 0 {
+            text(format!("{admin_days} days (set by your admin)")).size(13).into()
+        } else {
+            pick_list(&KEEP_NAMES[..], Some(keep_name(state.settings.transcript_keep_days)), Message::SelectTranscriptKeep)
+                .width(Length::Fixed(120.0))
+                .padding([6, 10])
+                .text_size(13)
+                .style(style::select)
+                .into()
+        };
         col = col.push(
             row![
                 text("Keep saved transcripts").size(13).color(t.muted),
-                pick_list(&KEEP_NAMES[..], Some(keep_name(state.settings.transcript_keep_days)), Message::SelectTranscriptKeep)
-                    .width(Length::Fixed(120.0))
-                    .padding([6, 10])
-                    .text_size(13)
-                    .style(style::select),
+                keep,
                 container(text("")).width(Length::Fill),
                 icon_button(
                     icons::TRASH,
@@ -2510,10 +2571,27 @@ fn recording_tab(state: &MainState) -> Element<'_, Message> {
     }
     col = col.push(recent_recordings_list(state, &t));
 
+    // The Admin Server may set the method and which sides are kept; then the choices are shown, not changeable.
+    let wire = state.handles.server();
+    let method_now = wire.record_method.unwrap_or(s.record_method);
+    let method_locked = wire.record_method.is_some();
+    match wire.record_sides {
+        crate::call_recorder::SIDES_AGENT => {
+            col = col.push(text("Your admin records your side only: the caller is not saved.").size(13).color(t.muted))
+        }
+        crate::call_recorder::SIDES_CALLER => {
+            col = col.push(text("Your admin records the caller's side only: your voice is not saved.").size(13).color(t.muted))
+        }
+        _ => {}
+    }
     col = col.push(text("How calls are found").size(15).font(bold()));
-    let option = |m: u8, title: &'static str, about: &'static str| -> Element<'_, Message> {
+    if method_locked {
+        col = col.push(text("Set by your admin.").size(12).color(t.muted));
+    }
+    // Locked: a click is ignored (`blocked_by_policy`), the admin's method stays selected.
+    let option = move |m: u8, title: &'static str, about: &'static str| -> Element<'_, Message> {
         column![
-            iced::widget::radio(title, m, Some(s.record_method), Message::SelectRecordMethod).size(18).text_size(14),
+            iced::widget::radio(title, m, Some(method_now), Message::SelectRecordMethod).size(18).text_size(14),
             container(text(about).size(12).color(t.muted)).padding(iced::Padding { left: 30.0, ..Default::default() }),
         ]
         .spacing(4)
@@ -2541,7 +2619,7 @@ fn recording_tab(state: &MainState) -> Element<'_, Message> {
             "For eyeBeam without VICIdial: a recording starts when eyeBeam starts a call and stops when it hangs up (a hold of up to 2 min stays in the same file). Other call apps are not recorded.",
         ));
 
-    if s.record_method == METHOD_API {
+    if method_now == METHOD_API {
         let field = |label: &'static str, hint: &'static str, value: &str, msg: fn(String) -> Message| -> Element<'_, Message> {
             row![
                 text(label).size(13).width(Length::Fixed(150.0)),
@@ -2613,10 +2691,10 @@ fn devices_tab(state: &MainState, wide: bool) -> Element<'_, Message> {
     let t = style::tokens_for(dark);
     let ready = speaker_ready(state);
     // One on/off switch per route. Microphone: on = not muted. Call audio (source + speakers) shares one switch.
-    let call_on = state.settings.call_audio_on;
+    let call_on = call_audio_now(state);
     let mic_on = state.handles.mic_master_enabled.is_on();
     let mic_switch: Element<'_, Message> = toggler(mic_on).on_toggle(|_| Message::ToggleMute).size(24).style(style::toggle).into();
-    let call_switch = || -> Element<'_, Message> { toggler(call_on).on_toggle(Message::ToggleCallAudio).size(24).style(style::toggle).into() };
+    let call_switch = || -> Element<'_, Message> { call_audio_toggle(state, 24.0) };
 
     let signal = state.input_level > 0.02;
     let mic_card = card(
