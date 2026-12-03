@@ -1,8 +1,10 @@
 //! Signed requests: every v2 call except enrolment carries
 //!
-//!     X-Device-Id:  <device_id>
-//!     X-Timestamp:  <unix milliseconds>
-//!     X-Signature:  base64url(Ed25519(METHOD \n PATH_AND_QUERY \n X-Timestamp \n hex(sha256(body))))
+//! ```text
+//! X-Device-Id:  <device_id>
+//! X-Timestamp:  <unix milliseconds>
+//! X-Signature:  base64url(Ed25519(METHOD \n PATH_AND_QUERY \n X-Timestamp \n hex(sha256(body))))
+//! ```
 //!
 //! signed with this PC's device key. The server refuses a (device, timestamp) pair it has seen, so one process-wide
 //! counter makes sure no two requests share a millisecond.

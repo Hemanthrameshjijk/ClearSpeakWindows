@@ -14,7 +14,7 @@ use accent_onnx::causal_resampler::CausalDownsampler3x;
 use dsp_core::{Consumer, Producer, RingBuffer, FRAME_SAMPLES};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,13 @@ const SYNC_EVERY: usize = RATE as usize * 5;
 /// Caller sound above this level counts as the caller being there (speech or hold music, not line hiss).
 const CALLER_ACTIVE_DB: f32 = -45.0;
 const RING_S: usize = 2;
+/// A 10 ms frame louder than this (RMS, dBFS) is voice for talk time (`call_log`): the agent side is the processed mic
+/// (noise and background voices already removed), the caller side what the agent hears.
+pub const AGENT_VOICE_DB: f32 = -40.0;
+pub const CALLER_VOICE_DB: f32 = -45.0;
+/// Frames of voice a side needs within a second for that second to count as someone speaking (a click or a cough
+/// is not).
+pub const VOICED_FRAMES_MIN: u32 = 20;
 
 const AGENT: usize = 0;
 const CALLER: usize = 1;
@@ -64,6 +71,10 @@ struct Shared {
     caller_heard_ms: AtomicU64,
     caller_flow_ms: AtomicU64,
     started: Instant,
+    /// Talk time, kept whether or not recording is on: frames each side delivered, and how many of them were voice,
+    /// since [`CallRecorder::take_voice`] last asked.
+    frames: [AtomicU32; 2],
+    voiced: [AtomicU32; 2],
 }
 
 fn new_shared() -> Shared {
@@ -77,6 +88,8 @@ fn new_shared() -> Shared {
         caller_heard_ms: AtomicU64::new(0),
         caller_flow_ms: AtomicU64::new(0),
         started: Instant::now(),
+        frames: [AtomicU32::new(0), AtomicU32::new(0)],
+        voiced: [AtomicU32::new(0), AtomicU32::new(0)],
     }
 }
 
@@ -88,8 +101,9 @@ pub struct RecorderTap {
 }
 
 impl RecorderTap {
-    /// Copies the frame (never changes it). Off = one atomic load.
+    /// Copies the frame (never changes it). Off = the frame's level for talk time and one atomic load.
     pub fn push(&mut self, frame: &[f32]) {
+        self.count_voice(frame);
         if !self.sh.armed.load(Relaxed) && !self.sh.listening.load(Relaxed) {
             return;
         }
@@ -99,6 +113,19 @@ impl RecorderTap {
                 self.gap(frame.len() - i);
                 break;
             }
+        }
+    }
+
+    /// Talk time (`call_log`): counts the frame, and whether it is voice. 480 multiply-adds and two atomic adds.
+    fn count_voice(&self, frame: &[f32]) {
+        if frame.is_empty() {
+            return;
+        }
+        self.sh.frames[self.side].fetch_add(1, Relaxed);
+        let ms = frame.iter().map(|v| v * v).sum::<f32>() / frame.len() as f32;
+        let db = if self.side == AGENT { AGENT_VOICE_DB } else { CALLER_VOICE_DB };
+        if ms > 10f32.powf(db / 10.0) {
+            self.sh.voiced[self.side].fetch_add(1, Relaxed);
         }
     }
 
@@ -197,6 +224,14 @@ impl CallRecorder {
         self.ago(&self.0.caller_heard_ms)
     }
 
+    /// Who spoke since the last call (once a second, from the engine's tick thread), whether or not recording is on.
+    pub fn take_voice(&self) -> crate::call_log::Voice {
+        let take = |a: &[AtomicU32; 2], k: usize| a[k].swap(0, Relaxed);
+        let (af, cf) = (take(&self.0.frames, AGENT), take(&self.0.frames, CALLER));
+        let (av, cv) = (take(&self.0.voiced, AGENT), take(&self.0.voiced, CALLER));
+        voice_second(af, av, cf, cv)
+    }
+
     /// Call audio is reaching ClearSpeak (the call app's speaker is routed through it).
     pub fn caller_audio_flowing(&self) -> bool {
         self.ago(&self.0.caller_flow_ms).is_some_and(|s| s < 3)
@@ -280,6 +315,16 @@ fn writer(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2]) {
             core.file = None;
         }
         *sh.recording.lock().unwrap() = core.file.as_ref().map(WavWriter::seconds);
+    }
+}
+
+/// One second's frame counts (all, voiced) per side -> who spoke.
+fn voice_second(agent_frames: u32, agent_voiced: u32, caller_frames: u32, caller_voiced: u32) -> crate::call_log::Voice {
+    crate::call_log::Voice {
+        agent: agent_voiced >= VOICED_FRAMES_MIN,
+        caller: caller_voiced >= VOICED_FRAMES_MIN,
+        agent_side: agent_frames > 0,
+        caller_side: caller_frames > 0,
     }
 }
 
@@ -474,6 +519,29 @@ mod tests {
         assert_eq!(s[0], [to_i16(0.5), to_i16(-0.5)], "agent left, caller right");
         assert_eq!(s[23_999], [to_i16(0.25), to_i16(-0.25)]);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn voice_is_counted_with_recording_off() {
+        let (mut agent, mut caller, rec) = start();
+        assert!(!rec.armed());
+        let speech = vec![0.1f32; FRAME_SAMPLES]; // -20 dBFS
+        let hiss = vec![0.003f32; FRAME_SAMPLES]; // about -50 dBFS
+        for _ in 0..VOICED_FRAMES_MIN {
+            agent.push(&speech);
+        }
+        for _ in 0..100 {
+            caller.push(&hiss);
+        }
+        let v = rec.take_voice();
+        assert!(v.agent && v.agent_side, "the agent spoke");
+        assert!(!v.caller && v.caller_side, "line hiss is not the caller");
+        let v = rec.take_voice();
+        assert!(!v.agent && !v.agent_side && !v.caller_side, "counts start again each second");
+        for _ in 0..VOICED_FRAMES_MIN - 1 {
+            agent.push(&speech);
+        }
+        assert!(!rec.take_voice().agent, "a moment's sound is not speech");
     }
 
     #[test]

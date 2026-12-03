@@ -1,7 +1,9 @@
 //! The admin's policy for this PC's person: which features are off, locked on or the agent's choice, and the link's
 //! settings (recording, uploads, outbox size...).
 //!
-//!     CLNPOL1.<base64url(json)>.<base64url(signature)>
+//! ```text
+//! CLNPOL1.<base64url(json)>.<base64url(signature)>
+//! ```
 //!
 //! Signed by the key that signs this PC's license tokens (the last key of the token's `oc` chain, or the root key), so
 //! an edited `policy.json` cannot unlock anything: it is checked again every time it is read. Its `org` and `uid` must

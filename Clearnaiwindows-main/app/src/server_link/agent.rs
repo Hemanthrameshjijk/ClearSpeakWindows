@@ -5,8 +5,10 @@
 //! screens) or a Group Policy writes. `person_name` is the person chosen in the installer: at enrolment the Admin
 //! Server joins this PC to the existing person of that name, or creates them.
 //!
-//!     {"server_url": "https://clearspeak.company.local", "enroll_token": "CSE1-....", "update_ring": "everyone",
-//!      "person_name": "Asha Kumar"}
+//! ```text
+//! {"server_url": "https://clearspeak.company.local", "enroll_token": "CSE1-....", "update_ring": "everyone",
+//!  "person_name": "Asha Kumar"}
+//! ```
 
 use serde::Deserialize;
 use std::path::PathBuf;

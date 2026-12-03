@@ -7,7 +7,8 @@
 //!    starts when the caller side has sound and stops after [`CALLER_GONE_SECS`] without any. An always-open line
 //!    with nobody on it is never recorded.
 //! 3. **Microphone**: the call app taking the mic starts a recording; letting it go pauses it (hold) and, after the
-//!    hold time, stops it (`call_log::CallTracker`).
+//!    hold time, stops it (`call_log::Line`). Talk time is decided separately (`call_log::CallTracker`): an open
+//!    line is not a call until someone speaks.
 //!
 //! Pure logic, no I/O: the engine's tick thread carries out the [`Action`]s (`host.rs`).
 
@@ -68,7 +69,7 @@ pub enum Action {
 /// What is known this second.
 pub struct Inputs<'a> {
     pub record_calls: bool,
-    /// From `CallTracker::take_events` this second.
+    /// From `call_log::Line::take_events` this second (the line: an app holding the mic).
     pub mic_events: &'a [CallEvent],
     /// A call app holds the mic (or did until moments ago and may come back: on hold).
     pub mic_in_call: bool,
@@ -97,7 +98,7 @@ struct Open {
 
 /// VICIdial answered this recently: its line is open all shift, so the fallbacks must not start an idle-line
 /// recording just because the page was hidden for a moment.
-const VICIDIAL_RECENT_SECS: u32 = 600;
+pub const VICIDIAL_RECENT_SECS: u32 = 600;
 
 #[derive(Default)]
 pub struct Session {

@@ -181,8 +181,6 @@ struct AutoRecord {
     session: crate::call_session::Session,
     vicidial: crate::vicidial::VicidialWatch,
     screen: crate::vicidial_screen::ScreenWatch,
-    /// Calls of the softphone alone ("eyeBeam call" method): other apps using the mic are not calls.
-    softphone_calls: crate::call_log::CallTracker,
     armed: Option<bool>,
     method: Option<u8>,
     /// The transcript was switched on for the calls (not by the agent): it goes off again after the call.
@@ -199,6 +197,9 @@ struct AutoRecord {
     /// The call being recorded: its files (without extension) and start (unix ms), queued for an Admin Server when it
     /// ends (`server_link::recordings`; nothing without a server).
     recorded: Option<(std::path::PathBuf, u64, String)>,
+    /// The recording's id is also a call's (it started during that call, or the call started during it and took its
+    /// id): no other call may take it.
+    recorded_id_taken: bool,
     /// The id of the call `call_log` sees now: a recording started during it takes the same id.
     call_id_now: Option<String>,
 }
@@ -223,12 +224,40 @@ impl AutoRecord {
         host.handles.device_switcher.set_caller_app(self.caller_app.map(|(pid, _)| pid));
     }
 
-    fn second(&mut self, host: &Host, calls: &mut crate::call_log::CallTracker, apps: &[String]) {
-        let h = &host.handles;
+    /// Before `call_log` decides this second's call: VICIdial's answer and whether only the softphone's line counts
+    /// ("eyeBeam call"). VICIdial is asked whenever it is the chosen method, recording on or off: talk time needs it
+    /// too (the same once-a-second reading as while recording).
+    fn call_signals(&mut self, host: &Host, settings: &settings::Settings) -> (Option<crate::vicidial::AgentState>, bool) {
+        use crate::call_session::{METHOD_API, METHOD_EYEBEAM, METHOD_SCREEN};
         if !self.password_checked {
             self.password_checked = true;
             protect_vicidial_password(host);
         }
+        let method = settings.record_method;
+        self.vicidial.set_config(if method == METHOD_API { crate::vicidial::Config::from_settings(settings) } else { None });
+        self.screen.set_on(method == METHOD_SCREEN);
+        let state = match method {
+            METHOD_SCREEN => self.screen.state(),
+            METHOD_API => self.vicidial.state(),
+            _ => None,
+        };
+        (state, method == METHOD_EYEBEAM)
+    }
+
+    /// The id of the recording going on, while no call has taken it: the next call to start takes it.
+    fn unclaimed_id(&self) -> Option<String> {
+        self.recorded.as_ref().filter(|_| !self.recorded_id_taken).map(|r| r.2.clone())
+    }
+
+    /// After `call_log` decided: a call that took the recording's id.
+    fn note_call(&mut self, call_id: Option<&str>) {
+        if call_id.is_some() && self.recorded.as_ref().map(|r| r.2.as_str()) == call_id {
+            self.recorded_id_taken = true;
+        }
+    }
+
+    fn second(&mut self, host: &Host, calls: &mut crate::call_log::CallTracker, apps: &[String], vstate: Option<crate::vicidial::AgentState>) {
+        let h = &host.handles;
         let settings = host.settings.lock().unwrap().clone();
         let rules = crate::server_link::live().rules;
         // The Admin Server may lock recording on or off; otherwise the agent's own switch.
@@ -258,24 +287,18 @@ impl AutoRecord {
             self.method = Some(method);
             crate::log_info!("[call] calls are found by: {}", crate::call_session::method_name(method));
         }
-        let api_cfg = crate::vicidial::Config::from_settings(&settings);
-        let api_set_up = api_cfg.is_some();
-        self.vicidial.set_config(if on && method == METHOD_API { api_cfg } else { None });
-        self.screen.set_on(on && method == METHOD_SCREEN);
-        let all_events = calls.take_events();
-        // The softphone's own calls, for the "eyeBeam call" method (its log lines are already written by `calls`).
+        let api_set_up = crate::vicidial::Config::from_settings(&settings).is_some();
+        // The lines (an app holding the mic) seen by `call_log` this second: recording follows them as before.
+        let all_events = calls.line_mut(false).take_events();
+        let softphone_events = calls.line_mut(true).take_events();
+        let _ = calls.take_events(); // the calls' own events: talk time only
         let softphone_apps: Vec<String> = apps.iter().filter(|a| crate::call_session::is_softphone(a)).cloned().collect();
-        let _ = self.softphone_calls.tick(&softphone_apps, Vec::new(), "");
-        let softphone_events = self.softphone_calls.take_events();
         let eyebeam = method == crate::call_session::METHOD_EYEBEAM;
-        let vstate = match method {
-            METHOD_SCREEN => self.screen.state(),
-            METHOD_API => self.vicidial.state(),
-            _ => None,
-        };
+        // VICIdial is read for talk time even with recording off; recording only uses it while on.
+        let vstate = if on && matches!(method, METHOD_API | METHOD_SCREEN) { vstate } else { None };
         let routed = h.recorder.caller_audio_flowing();
         let mut line: String = if eyebeam && on {
-            if self.softphone_calls.in_call() {
+            if calls.line(true).open() {
                 "eyeBeam call in progress.".into()
             } else {
                 "Waiting for an eyeBeam call (noticed when eyeBeam opens the microphone).".into()
@@ -291,7 +314,7 @@ impl AutoRecord {
         let actions = self.session.tick(&crate::call_session::Inputs {
             record_calls: on,
             mic_events: if eyebeam { &softphone_events } else { &all_events },
-            mic_in_call: if eyebeam { self.softphone_calls.in_call() } else { calls.in_call() },
+            mic_in_call: calls.line(eyebeam).open(),
             mic_apps: if eyebeam { &softphone_apps } else { apps },
             vicidial: vstate.as_ref(),
             // eyeBeam's own start and end decide; the caller side is still recorded when it is routed.
@@ -331,6 +354,8 @@ impl AutoRecord {
                 let start_ms = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
                     .saturating_sub(pre_roll_secs as u64 * 1000);
                 // The call's own id when call_log already sees the call, so its summary, recording and transcript match.
+                // Otherwise a new id, which the next call to start takes (`unclaimed_id`).
+                self.recorded_id_taken = self.call_id_now.is_some();
                 let call_id = self.call_id_now.clone().unwrap_or_else(crate::server_link::outbox::uuid);
                 self.recorded = Some((stem.clone(), start_ms, call_id));
                 let mut header = format!("Call {}  App: {app}", self.stamp);
@@ -1228,9 +1253,20 @@ pub fn run_engine() {
                     exposure.second(&host.handles, &settings, ticks % 600 == 0);
                     perf_second(&host.handles, &mut governor, &mut perf_frames);
                     let apps = crate::call_log::mic_users();
-                    for line in calls.tick(&apps, call_features(&host.handles), &call_stats(&host.handles)) {
+                    // One customer call at a time, from VICIdial, or the line plus someone speaking (`call_log`),
+                    // whether or not recording is on: its summary is the call's talk time.
+                    let (vstate, softphone_only) = auto_record.call_signals(&host, &settings);
+                    calls.offer_id(auto_record.unclaimed_id());
+                    let signals = crate::call_log::Signals {
+                        apps: &apps,
+                        softphone_only,
+                        vicidial: vstate.as_ref(),
+                        voice: host.handles.recorder.take_voice(),
+                    };
+                    for line in calls.tick(&signals, call_features(&host.handles), &call_stats(&host.handles)) {
                         crate::log_info!("{line}");
                     }
+                    auto_record.note_call(calls.call_id());
                     // Dropped frames and capture gaps at the start of the call, for its `call.quality` event.
                     if calls.in_call() && quality_from.is_none() {
                         quality_from = Some(dropout_count(&host.handles));
@@ -1245,8 +1281,8 @@ pub fn run_engine() {
                     }
                     // For the Admin Server's heartbeat and live listen (cheap stores; nothing reads them without one).
                     crate::server_link::listen::set_in_call(calls.in_call());
-                    crate::server_link::heartbeat::set_call_app(if calls.in_call() { apps.first().map_or("", |a| a.as_str()) } else { "" });
-                    auto_record.second(&host, &mut calls, &apps);
+                    crate::server_link::heartbeat::set_call_app(calls.call_app().unwrap_or(""));
+                    auto_record.second(&host, &mut calls, &apps, vstate);
                 }
                 if ticks % 10 == 0 {
                     if let Some(p) = cpu.sample() {
