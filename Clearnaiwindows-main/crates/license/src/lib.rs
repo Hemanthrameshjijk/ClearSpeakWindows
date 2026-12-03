@@ -12,6 +12,14 @@ pub mod token;
 
 pub use token::{Payload, TokenError};
 
+/// The public half of the owner's license-signing key (the production key of the license server; its secret is an
+/// encrypted file outside every repository). It can only check keys, never make them. Used by the app and by the
+/// installer's licence-key screen.
+pub const PUBLIC_KEY: [u8; 32] = [
+    0xd6, 0xb9, 0x5c, 0xda, 0xe2, 0xd7, 0x43, 0x35, 0x9d, 0xd4, 0x48, 0x85, 0x94, 0x28, 0x6c, 0x12, 0x0a, 0x8e, 0x5e, 0x57, 0x60,
+    0x85, 0x2a, 0x99, 0x64, 0x0e, 0x27, 0xd0, 0x98, 0x8f, 0xc7, 0x51,
+];
+
 /// Where a copy stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {

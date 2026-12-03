@@ -56,6 +56,10 @@ pub struct Settings {
     /// The pasted license key (empty = none). Checked on every start with the public key built into the app.
     #[serde(default)]
     pub license_key: String,
+    /// The licence key (or test code) the installer stored for this PC (`HKLM\...\Policies\ClearSpeak\LicenseKey`)
+    /// that this person's settings already took, so a key removed later by signing out is not taken again.
+    #[serde(default)]
+    pub installer_key_taken: String,
     /// Unix seconds of the first launch. No longer used (there is no free trial in the app); kept so old settings files load.
     #[serde(default)]
     pub first_run_at: u64,
@@ -359,6 +363,7 @@ impl Default for Settings {
             user_name: String::new(),
             user_email: String::new(),
             license_key: String::new(),
+            installer_key_taken: String::new(),
             first_run_at: 0,
             last_seen_at: 0,
             schema_version: default_schema_version(),
@@ -431,6 +436,13 @@ pub fn settings_path() -> Option<PathBuf> {
 /// setting in the first place.
 pub fn load() -> Settings {
     let mut s = load_file();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if take_installer_key(&mut s, crate::server_link::agent::policy_value("LicenseKey"), now) {
+        match save(&s) {
+            Ok(()) => crate::log_info!("[license] licence key from setup taken for this person"),
+            Err(e) => crate::log_error!("[license] could not save the licence key from setup: {e}"),
+        }
+    }
     if !crate::ui_logic::VOICE_AUTO_OFFERED {
         s.accent_voice_auto = false;
     }
@@ -438,6 +450,32 @@ pub fn load() -> Settings {
         s.accent_own_voice = false;
     }
     s
+}
+
+/// The setup screen "Licence key" stores the key (or the test code) machine-wide; each person's settings take it the
+/// first time they find it, if they have no license yet. Returns true when it was taken (the caller saves).
+pub fn take_installer_key(s: &mut Settings, machine: Option<String>, now: u64) -> bool {
+    let Some(key) = machine else { return false };
+    if s.installer_key_taken == key || !s.license_key.trim().is_empty() {
+        return false;
+    }
+    let token = if key == crate::dev_code::CODE {
+        if !crate::dev_code::ENABLED {
+            return false;
+        }
+        s.user_name = "Developer (test build)".to_string();
+        s.user_email.clear();
+        crate::dev_code::token("", now)
+    } else {
+        if let Ok((_, p)) = license::token::signing_key(&key, &crate::license_key::PUBLIC_KEY) {
+            s.user_name = p.name.clone();
+            s.user_email = p.email.clone();
+        }
+        key.clone()
+    };
+    s.license_key = crate::dpapi::protect(&token);
+    s.installer_key_taken = key;
+    true
 }
 
 fn load_file() -> Settings {
@@ -733,5 +771,39 @@ mod tests {
         // to `Settings::default()` rather than get a half-initialized value.
         let result: Result<Settings, _> = serde_json::from_str("{}");
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod installer_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_setup_key_is_taken_once_and_never_over_a_license() {
+        let mut s = Settings::default();
+        assert!(!take_installer_key(&mut s, None, 1_000), "no key from setup: nothing");
+        assert!(take_installer_key(&mut s, Some("CLNAI1.not.real".into()), 1_000));
+        assert_eq!(crate::dpapi::unprotect(&s.license_key), "CLNAI1.not.real");
+        assert_eq!(s.installer_key_taken, "CLNAI1.not.real");
+        assert!(!take_installer_key(&mut s, Some("CLNAI1.not.real".into()), 2_000), "taken already");
+
+        // Signed out later (key cleared): the same setup key is not forced back.
+        s.license_key.clear();
+        assert!(!take_installer_key(&mut s, Some("CLNAI1.not.real".into()), 3_000));
+
+        // A license pasted by hand is never replaced by a different setup key.
+        s.license_key = crate::dpapi::protect("CLNAI1.pasted");
+        assert!(!take_installer_key(&mut s, Some("CLNAI1.other".into()), 4_000));
+    }
+
+    #[test]
+    fn the_test_code_from_setup_becomes_a_dev_sign_in() {
+        let mut s = Settings::default();
+        let took = take_installer_key(&mut s, Some(crate::dev_code::CODE.into()), 5_000);
+        assert_eq!(took, crate::dev_code::ENABLED);
+        if took {
+            assert_eq!(crate::dpapi::unprotect(&s.license_key), crate::dev_code::token("", 5_000));
+            assert_eq!(s.user_name, "Developer (test build)");
+        }
     }
 }

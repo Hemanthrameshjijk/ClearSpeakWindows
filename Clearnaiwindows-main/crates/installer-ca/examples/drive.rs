@@ -36,11 +36,12 @@ fn main() {
         let rc = match a.as_str() {
             "CheckServer" => installer_ca::CheckServer(h),
             "CheckPerson" => installer_ca::CheckPerson(h),
+            "CheckKey" => installer_ca::CheckKey(h),
             "ApplyAgentConfig" => installer_ca::ApplyAgentConfig(h),
             other => panic!("unknown action {other}"),
         };
         println!("{a} -> {rc}");
-        for p in ["SERVER", "SERVER_OK", "SERVER_CERT_UNTRUSTED", "SERVER_CERT_THUMB", "SERVER_SUMMARY", "PERSON_NAME", "PERSON_OK", "PERSON_SUMMARY", "CS_MSG"] {
+        for p in ["KEY_OK", "KEY_SUMMARY", "LICENSE_KEY", "SERVER", "SERVER_OK", "SERVER_CERT_UNTRUSTED", "SERVER_CERT_THUMB", "SERVER_SUMMARY", "PERSON_NAME", "PERSON_OK", "PERSON_SUMMARY", "CS_MSG"] {
             let v = get(h, p);
             if !v.is_empty() {
                 println!("   {p} = {v}");

@@ -26,6 +26,9 @@ path = "src/bin/clearspeak-updater.rs"
 # `dev-code`: test builds only. Typing 1111111111 on the sign-in page unlocks everything for 365 days (src/dev_code.rs).
 # Never enable it for customer installers.
 [features]
+# The dev code is ON in every build for now (owner's decision, 2 Dec 2026: "in all until I say"). To make customer
+# builds without it again, remove "dev-code" from `default` (or build with --no-default-features).
+default = ["dev-code"]
 dev-code = []
 # `no-voice-auto`: builds without the Accent voice "Auto" (male / female detection). The picker lists only the six
 # voices, and a saved "Auto" falls back to the voice chosen in it.

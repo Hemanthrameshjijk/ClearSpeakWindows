@@ -102,6 +102,11 @@ mod reg {
     }
 }
 
+/// A value under `HKLM\SOFTWARE\Policies\ClearSpeak` (installer / Group Policy), trimmed; `None` when absent or empty.
+pub fn policy_value(name: &str) -> Option<String> {
+    reg::read(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
 /// The server address from `agent.json`, or "" when there is none.
 pub fn server_url() -> String {
     load().map(|c| c.server_url).unwrap_or_default()

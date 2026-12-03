@@ -6,6 +6,8 @@
 //!      `SERVER_CERT_THUMB`); once the person ticks "Trust" (`TRUSTCERT=1`) the same certificate is accepted.
 //!   2. The person's name. Next runs [`CheckPerson`]: `POST {SERVER}/v2/agent/enrol/person` says whether that name is
 //!      an existing person (this PC joins them) or a new one (created at enrolment).
+//! Or, instead of an Admin Server, a licence key: [`CheckKey`] checks the key's signature and end date (whether it is
+//! for this PC is checked by ClearSpeak itself at first start), or accepts the test code.
 //! Install (deferred, as SYSTEM): [`ApplyAgentConfig`] trusts the certificate the person approved (or, for a silent
 //! install, the one whose thumbprint `TRUST_THUMBPRINT=` names) and writes `%ProgramData%\ClearSpeak\agent.json`
 //! (server, token, person), which the app reads before the registry values.
@@ -71,6 +73,44 @@ pub mod util {
         match serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v.get("detail").cloned()) {
             Some(serde_json::Value::String(s)) if !s.is_empty() => s,
             _ => format!("The Admin Server answered HTTP {status}."),
+        }
+    }
+
+    /// The test code typed in the app's sign-in box (`app/src/dev_code.rs`); setup accepts it the same way.
+    pub const TEST_CODE: &str = "1111111111";
+
+    /// "2026-12-02" from unix seconds (UTC), without a date library.
+    pub fn day(secs: u64) -> String {
+        let days = (secs / 86_400) as i64;
+        // Civil-from-days (Howard Hinnant).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+
+    /// The licence-key screen's verdict: (may go on, the line to show).
+    pub fn key_outcome(key: &str, now: u64) -> (bool, String) {
+        let key: String = key.split_whitespace().collect();
+        if key.is_empty() {
+            return (false, "Paste the licence key your admin sent, or go Back and choose another way.".into());
+        }
+        if key == TEST_CODE {
+            return (true, "Test code: every feature for 365 days on this PC (from the first start).".into());
+        }
+        match license::token::signing_key(&key, &license::PUBLIC_KEY) {
+            Err(_) => (false, "That is not a valid ClearSpeak licence key. Copy the whole key your admin sent, without changes.".into()),
+            Ok((_, p)) if p.exp <= now => (false, format!("That licence key ended on {}. Ask your admin for a new one.", day(p.exp))),
+            Ok((_, p)) => {
+                let feats = if p.feat.is_empty() { "no features".to_string() } else { p.feat.join(", ") };
+                (true, format!("Licence for {} ({feats}) until {}. It works only on the PC it was made for.", p.name, day(p.exp)))
+            }
         }
     }
 
@@ -377,6 +417,20 @@ mod win {
         }
     }
 
+    pub fn check_key(h: MsiHandle) {
+        set(h, "KEY_OK", "0");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let key: String = get(h, "LICENSE_KEY").split_whitespace().collect();
+        let (ok, line) = key_outcome(&key, now);
+        if ok {
+            set(h, "LICENSE_KEY", &key);
+            set(h, "KEY_SUMMARY", &line);
+            set(h, "KEY_OK", "1");
+        } else {
+            set(h, "CS_MSG", &line);
+        }
+    }
+
     pub fn check_person(h: MsiHandle) {
         set(h, "PERSON_OK", "0");
         let name = tidy_name(&get(h, "PERSON_NAME"));
@@ -471,6 +525,14 @@ pub extern "system" fn CheckPerson(h: u32) -> u32 {
     0
 }
 
+/// Setup screen "Licence key", Next: check the pasted key (or the test code). Always succeeds (see `KEY_OK`, `CS_MSG`).
+#[cfg(windows)]
+#[no_mangle]
+pub extern "system" fn CheckKey(h: u32) -> u32 {
+    win::check_key(h);
+    0
+}
+
 /// Install (deferred, SYSTEM): trust the approved certificate, write agent.json.
 #[cfg(windows)]
 #[no_mangle]
@@ -490,6 +552,24 @@ mod tests {
         assert_eq!(split_url("https://cs.local:8443/admin/").unwrap(), (true, "cs.local".into(), 8443, "/admin".into()));
         assert!(split_url("ftp://x").is_err());
         assert!(split_url("https://cs.local:abc").is_err());
+    }
+
+    #[test]
+    fn licence_keys_and_the_test_code() {
+        assert_eq!(day(0), "1970-01-01");
+        assert_eq!(day(1_796_208_000), "2026-12-02");
+        assert!(key_outcome("1111111111", 0).0);
+        assert!(key_outcome(" 11111 11111 ", 0).0, "spaces and line breaks from copying are ignored");
+        assert!(!key_outcome("", 0).0);
+        assert!(!key_outcome("CLNAI1.garbage.here", 0).0);
+        // A real key signed with a throwaway secret: the built-in public key must refuse it.
+        let secret = [7u8; 32];
+        let p = license::Payload {
+            v: 1, lid: "l".into(), org: "o".into(), uid: "u".into(), name: "Asha".into(), email: String::new(),
+            orgname: String::new(), dev: vec![], min: 0, feat: vec!["accent".into()], iat: 1, exp: 2_000_000_000, oc: vec![],
+        };
+        let forged = license::token::sign(&p, &secret);
+        assert!(!key_outcome(&forged, 1_000).0, "only keys signed by ClearSpeak pass");
     }
 
     #[test]

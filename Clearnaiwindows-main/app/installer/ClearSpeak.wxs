@@ -2,7 +2,8 @@
   ClearSpeak MSI (WiX Toolset 5), for IT deployment by Group Policy, Intune or SCCM. Built by build-msi.ps1, which
   stages the program, libraries and models into one folder ($(var.Payload)) first.
 
-  Interactive install (double-click): Welcome -> Admin Server address + enrolment token (checked against the server,
+  Interactive install (double-click): Welcome -> how this PC gets its licence (LICENSE_MODE: server | key | later).
+  server: Admin Server address + enrolment token (checked against the server,
   with a "Trust this server" step for a certificate this PC does not trust yet) -> the person's name (the server says
   existing person or new person) -> summary -> install. The checks run in installer_ca.dll (crates/installer-ca).
 
@@ -15,6 +16,9 @@
       PERSON_NAME       the person this PC belongs to: the Admin Server uses the existing person of that name, or creates
                         them, at enrolment (PersonName / agent.json person_name). Empty = decided by the Windows login.
       TRUST_THUMBPRINT  silent installs: trust the Admin Server's certificate if its SHA-1 thumbprint is this one.
+      LICENSE_KEY       a licence key (or the test code) instead of an Admin Server: stored machine-wide
+                        (HKLM\SOFTWARE\Policies\ClearSpeak\LicenseKey); each person's ClearSpeak takes it at first start.
+      LICENSE_MODE      server (default) | key | later: which of the above the setup screens chose.
       AUTOSTART=1       start ClearSpeak at every user's sign-in (HKLM Run). Default: the app's own per-user switch.
       DESKTOP_SHORTCUT=0  no desktop shortcut (default 1).
 
@@ -44,6 +48,8 @@
     <Property Id="TRUSTCERT" Secure="yes" />
     <Property Id="SERVER_CERT_DER" Secure="yes" Hidden="yes" />
     <Property Id="TRUST_THUMBPRINT" Secure="yes" />
+    <Property Id="LICENSE_MODE" Value="server" Secure="yes" />
+    <Property Id="LICENSE_KEY" Secure="yes" Hidden="yes" />
     <!-- The install step's data holds the enrolment token: keep it out of msiexec logs. -->
     <Property Id="ApplyAgentConfig" Hidden="yes" />
 
@@ -51,10 +57,11 @@
     <Binary Id="CsCa" SourceFile="$(var.CaDll)" />
     <CustomAction Id="CheckServer" BinaryRef="CsCa" DllEntry="CheckServer" Execute="immediate" Return="check" />
     <CustomAction Id="CheckPerson" BinaryRef="CsCa" DllEntry="CheckPerson" Execute="immediate" Return="check" />
+    <CustomAction Id="CheckKey" BinaryRef="CsCa" DllEntry="CheckKey" Execute="immediate" Return="check" />
     <!-- As SYSTEM: trust the certificate the person approved (or TRUST_THUMBPRINT names), write agent.json. -->
     <CustomAction Id="ApplyAgentConfig" BinaryRef="CsCa" DllEntry="ApplyAgentConfig" Execute="deferred" Impersonate="no" Return="check" />
     <SetProperty Id="ApplyAgentConfig" Value="[SERVER]|[ENROLL]|[PERSON_NAME]|[SERVER_CERT_DER]|[TRUST_THUMBPRINT]"
-                 Before="ApplyAgentConfig" Sequence="execute" Condition="SERVER AND NOT REMOVE" />
+                 Before="ApplyAgentConfig" Sequence="execute" Condition="SERVER AND LICENSE_MODE = &quot;server&quot; AND NOT REMOVE" />
 
     <!-- The .exe (NSIS) installer's install: 32-bit view of the uninstall key, InstallLocation has no trailing slash. -->
     <Property Id="NSISDIR">
@@ -67,7 +74,7 @@
                   ExeCommand="&quot;[NSISDIR]\Uninstall.exe&quot; /S _?=[NSISDIR]" />
     <InstallExecuteSequence>
       <Custom Action="RemoveExeInstall" After="InstallInitialize" Condition="NSISDIR AND NOT Installed AND NOT REMOVE" />
-      <Custom Action="ApplyAgentConfig" After="WriteRegistryValues" Condition="SERVER AND NOT REMOVE" />
+      <Custom Action="ApplyAgentConfig" After="WriteRegistryValues" Condition="SERVER AND LICENSE_MODE = &quot;server&quot; AND NOT REMOVE" />
     </InstallExecuteSequence>
 
     <UI Id="ClearSpeakUI">
@@ -91,15 +98,86 @@
       <DialogRef Id="MaintenanceTypeDlg" />
 
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
-      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CsServerDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CsModeDlg" Condition="NOT Installed" />
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
-      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CsSummaryDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CsSummaryDlg" Order="1" Condition="NOT Installed AND LICENSE_MODE = &quot;server&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CsKeySummaryDlg" Order="1" Condition="NOT Installed AND LICENSE_MODE = &quot;key&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CsModeDlg" Order="1" Condition="NOT Installed AND LICENSE_MODE = &quot;later&quot;" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="Installed AND PATCH" />
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <!-- 0. How this PC gets its licence -->
+      <Dialog Id="CsModeDlg" Width="370" Height="270" Title="ClearSpeak Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}How will this PC get its licence?" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose one. You can also activate later inside ClearSpeak." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Mode" Type="RadioButtonGroup" X="20" Y="56" Width="330" Height="168" Property="LICENSE_MODE">
+          <RadioButtonGroup Property="LICENSE_MODE">
+            <RadioButton Value="server" X="0" Y="0" Width="330" Height="50" Text="Connect to our Admin Server. The PC gets its licence from your company's Admin Server (address and enrolment token) and shows on its Live agents page." />
+            <RadioButton Value="key" X="0" Y="58" Width="330" Height="50" Text="Enter a licence key. No server needed: paste the licence key your admin sent for this PC, or the test code." />
+            <RadioButton Value="later" X="0" Y="116" Width="330" Height="50" Text="Skip and activate later. ClearSpeak opens its sign-in page: Device Code, licence key or activation code." />
+          </RadioButtonGroup>
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="WelcomeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="NewDialog" Value="CsServerDlg" Order="1" Condition="LICENSE_MODE = &quot;server&quot;" />
+          <Publish Event="NewDialog" Value="CsKeyDlg" Order="2" Condition="LICENSE_MODE = &quot;key&quot;" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="3" Condition="LICENSE_MODE = &quot;later&quot;" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- Licence key instead of an Admin Server -->
+      <Dialog Id="CsKeyDlg" Width="370" Height="270" Title="ClearSpeak Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Licence key" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Setup checks the key before it goes on." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="KeyLabel" Type="Text" X="20" Y="58" Width="330" Height="12" NoPrefix="yes" Text="Paste the licence key (or the test code):" />
+        <Control Id="KeyEdit" Type="Edit" X="20" Y="72" Width="330" Height="70" Multiline="yes" Property="LICENSE_KEY" Text="{4000}" />
+        <Control Id="Help1" Type="Text" X="20" Y="152" Width="330" Height="40" NoPrefix="yes" Text="A licence key works only on the PC it was made for (its Device Code). Every person who signs in to Windows on this PC gets it the first time they open ClearSpeak." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="CsModeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="DoAction" Value="CheckKey" Order="1" />
+          <Publish Event="SpawnDialog" Value="CsMsgDlg" Order="2" Condition="KEY_OK &lt;&gt; &quot;1&quot;" />
+          <Publish Event="NewDialog" Value="CsKeySummaryDlg" Order="3" Condition="KEY_OK = &quot;1&quot;" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="CsKeySummaryDlg" Width="370" Height="270" Title="ClearSpeak Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Licence key checked" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Click Next, then Install." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="KeyLine" Type="Text" X="20" Y="62" Width="330" Height="40" NoPrefix="yes" Text="[KEY_SUMMARY]" />
+        <Control Id="Help" Type="Text" X="20" Y="110" Width="330" Height="40" NoPrefix="yes" Text="ClearSpeak uses this licence the first time it starts. No server or internet is needed." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="CsKeyDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
 
       <!-- 1. Admin Server + token -->
       <Dialog Id="CsServerDlg" Width="370" Height="270" Title="ClearSpeak Setup">
@@ -115,7 +193,7 @@
         <Control Id="Help2" Type="Text" X="20" Y="180" Width="330" Height="30" NoPrefix="yes" Text="If Windows does not trust the server's certificate yet, setup shows its fingerprint and asks whether to trust it." />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
-          <Publish Event="NewDialog" Value="WelcomeDlg" />
+          <Publish Event="NewDialog" Value="CsModeDlg" />
         </Control>
         <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
           <Publish Event="DoAction" Value="CheckServer" Order="1" />
@@ -251,14 +329,18 @@
       </Component>
 
       <!-- Admin Server address and enrolment token: permanent, so an upgrade or uninstall keeps them (like agent.json). -->
-      <Component Id="ServerUrl" Directory="INSTALLFOLDER" Guid="5A8D3C21-0B7E-4F96-8E14-3D2C6B9A7F02" Permanent="yes" Condition="SERVER">
+      <Component Id="ServerUrl" Directory="INSTALLFOLDER" Guid="5A8D3C21-0B7E-4F96-8E14-3D2C6B9A7F02" Permanent="yes" Condition="SERVER AND LICENSE_MODE = &quot;server&quot;">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\ClearSpeak" Name="ServerUrl" Value="[SERVER]" Type="string" KeyPath="yes" />
       </Component>
-      <Component Id="EnrollToken" Directory="INSTALLFOLDER" Guid="E7B2914C-5F3A-4D08-B6C1-9A0E2D4F8B63" Permanent="yes" Condition="ENROLL">
+      <Component Id="EnrollToken" Directory="INSTALLFOLDER" Guid="E7B2914C-5F3A-4D08-B6C1-9A0E2D4F8B63" Permanent="yes" Condition="ENROLL AND LICENSE_MODE = &quot;server&quot;">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\ClearSpeak" Name="EnrollToken" Value="[ENROLL]" Type="string" KeyPath="yes" />
       </Component>
-      <Component Id="PersonName" Directory="INSTALLFOLDER" Guid="3D6F2A91-8C47-4B1E-A5D2-7E9C0B4F1A63" Permanent="yes" Condition="PERSON_NAME">
+      <Component Id="PersonName" Directory="INSTALLFOLDER" Guid="3D6F2A91-8C47-4B1E-A5D2-7E9C0B4F1A63" Permanent="yes" Condition="PERSON_NAME AND LICENSE_MODE = &quot;server&quot;">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\ClearSpeak" Name="PersonName" Value="[PERSON_NAME]" Type="string" KeyPath="yes" />
+      </Component>
+      <!-- A licence key (or the test code) chosen instead of an Admin Server: each person's ClearSpeak takes it once. -->
+      <Component Id="LicenseKey" Directory="INSTALLFOLDER" Guid="8B2E5D47-1F9C-4A36-B0E8-6C3D9A2F7E14" Permanent="yes" Condition="LICENSE_KEY AND LICENSE_MODE &lt;&gt; &quot;later&quot;">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Policies\ClearSpeak" Name="LicenseKey" Value="[LICENSE_KEY]" Type="string" KeyPath="yes" />
       </Component>
     </Feature>
   </Package>
