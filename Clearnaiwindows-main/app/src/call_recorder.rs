@@ -95,6 +95,9 @@ struct Shared {
     voiced: [AtomicU32; 2],
     /// [`SIDES_BOTH`], [`SIDES_AGENT`] or [`SIDES_CALLER`]: what the file keeps (live listen always hears both).
     sides: AtomicU8,
+    /// 16 kHz samples with sound on each side (agent, caller) in the current recording, not counting holds: a side
+    /// that stays at 0 was not recorded (`CallRecorder::side_sound_secs`).
+    rec_sound: [AtomicU32; 2],
 }
 
 fn new_shared() -> Shared {
@@ -111,6 +114,7 @@ fn new_shared() -> Shared {
         frames: [AtomicU32::new(0), AtomicU32::new(0)],
         voiced: [AtomicU32::new(0), AtomicU32::new(0)],
         sides: AtomicU8::new(SIDES_BOTH),
+        rec_sound: [AtomicU32::new(0), AtomicU32::new(0)],
     }
 }
 
@@ -262,6 +266,43 @@ impl CallRecorder {
     pub fn caller_audio_flowing(&self) -> bool {
         self.ago(&self.0.caller_flow_ms).is_some_and(|s| s < 3)
     }
+
+    /// Seconds with sound on the agent's and the caller's side in the current (or just stopped) recording.
+    pub fn side_sound_secs(&self) -> [u32; 2] {
+        [AGENT, CALLER].map(|k| self.0.rec_sound[k].load(Relaxed) / RATE)
+    }
+}
+
+/// Recordings shorter than this are not checked for a silent side (a wrong number, a quick hang-up).
+pub const CHECK_AFTER_SECS: u32 = 60;
+
+/// A recorded side that never had sound: `(event kind, reason)` for the log and the Admin Server, or `None` when both
+/// sides were heard (or the call was too short to tell, or the admin keeps that side out anyway). Pure.
+pub fn check_sides(secs: u32, sound_secs: [u32; 2], sides: u8) -> Option<(&'static str, String)> {
+    if secs < CHECK_AFTER_SECS {
+        return None;
+    }
+    let mins = secs.div_ceil(60);
+    if sides != SIDES_AGENT && sound_secs[CALLER] == 0 {
+        return Some(("recording.caller_silent", format!("the caller side of a {mins} min recording was silent the whole time")));
+    }
+    if sides != SIDES_CALLER && sound_secs[AGENT] == 0 {
+        return Some(("recording.agent_silent", format!("the agent side of a {mins} min recording was silent the whole time")));
+    }
+    None
+}
+
+/// What the agent sees in the window for a silent side: the reason and what to do. Pure.
+pub fn side_fix(kind: &str, why: &str) -> String {
+    let fix = match kind {
+        "recording.caller_silent" => {
+            "Fix: if the call app plays to your headset, set Call audio source to none (Speaker tab) so ClearSpeak records the call app's own sound; if it plays to a cable, pick that same cable as the Call audio source."
+        }
+        _ => "Fix: unmute ClearSpeak, and pick your headset (not a cable) as ClearSpeak's microphone.",
+    };
+    let mut w = why.chars();
+    let why: String = w.next().map(|c| c.to_uppercase().chain(w).collect()).unwrap_or_default();
+    format!("Last recording: {why}. {fix}")
 }
 
 /// Agent tap (mic thread), caller tap (call-audio thread) and the control handle; starts the writer thread.
@@ -288,6 +329,9 @@ fn writer(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2]) {
             match cmd {
                 Cmd::Start(path, pre_secs) => {
                     core.finish();
+                    for k in [AGENT, CALLER] {
+                        sh.rec_sound[k].store(0, Relaxed);
+                    }
                     if let Err(e) = core.start(&path, pre_secs) {
                         crate::log_info!("[call] could not create the recording file: {e}");
                     }
@@ -319,11 +363,15 @@ fn writer(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2]) {
                     *s = cons[k].pop().unwrap_or(0.0);
                 }
                 let x16 = down[k].push(&chunk);
+                let sound = level_db(&x16) > CALLER_ACTIVE_DB;
                 if k == CALLER {
                     sh.caller_flow_ms.store(now.max(1), Relaxed);
-                    if level_db(&x16) > CALLER_ACTIVE_DB {
+                    if sound {
                         sh.caller_heard_ms.store(now.max(1), Relaxed);
                     }
+                }
+                if sound && core.file.is_some() && !core.paused {
+                    sh.rec_sound[k].fetch_add(x16.len() as u32, Relaxed);
                 }
                 core.feed(k, &x16, now);
             }
@@ -527,6 +575,20 @@ mod tests {
 
     fn tmp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("clearspeak-rec-{tag}-{}.wav", std::process::id()))
+    }
+
+    #[test]
+    fn a_silent_side_is_reported_with_a_fix() {
+        assert_eq!(check_sides(59, [0, 0], SIDES_BOTH), None, "too short to tell");
+        assert_eq!(check_sides(300, [40, 25], SIDES_BOTH), None);
+        let (kind, why) = check_sides(300, [40, 0], SIDES_BOTH).unwrap();
+        assert_eq!((kind, why.as_str()), ("recording.caller_silent", "the caller side of a 5 min recording was silent the whole time"));
+        assert_eq!(check_sides(300, [40, 0], SIDES_AGENT), None, "the admin keeps the caller out anyway");
+        assert_eq!(check_sides(61, [0, 9], SIDES_BOTH).unwrap().0, "recording.agent_silent");
+        assert_eq!(check_sides(61, [0, 9], SIDES_CALLER), None);
+        let text = side_fix(kind, &why);
+        assert!(text.starts_with("Last recording: The caller side") && text.contains("Call audio source"), "{text}");
+        assert!(!text.contains("  "), "no run of spaces: {text}");
     }
 
     #[test]

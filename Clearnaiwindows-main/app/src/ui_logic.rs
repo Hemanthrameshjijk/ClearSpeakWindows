@@ -396,6 +396,18 @@ pub fn format_transcript(lines: &[(u32, String)]) -> String {
 pub struct Alert {
     pub key: &'static str,
     pub text: String,
+    /// A warning (yellow: something to fix when you can) rather than an error (red: something does not work).
+    pub warn: bool,
+}
+
+impl Alert {
+    fn bad(key: &'static str, text: impl Into<String>) -> Self {
+        Self { key, text: text.into(), warn: false }
+    }
+
+    fn warn(key: &'static str, text: impl Into<String>) -> Self {
+        Self { key, text: text.into(), warn: true }
+    }
 }
 
 /// What the alert rules look at. Each field is only set when the matching feature is switched on.
@@ -409,6 +421,8 @@ pub struct AlertInput {
     pub bvc_unavailable: bool,
     /// Background voice removal is on but stopped responding and was switched off for this session.
     pub bvc_stopped: bool,
+    /// The last recording had a silent side: the reason and the fix (`call_recorder::side_fix`).
+    pub recording_problem: Option<String>,
     /// Processing has been over its time budget for several seconds.
     pub cpu_struggling: bool,
     /// The window lost its connection to the background engine (it reconnects by itself).
@@ -533,50 +547,59 @@ pub fn license_line(status: &license::Status, now: u64) -> String {
 pub fn alerts(i: &AlertInput) -> Vec<Alert> {
     let mut out = Vec::new();
     if i.mic_too_quiet {
-        out.push(Alert {
-            key: "mic-quiet",
-            text: "Your microphone is quiet, so the accent will sound worse. Raise Mic sensitivity, or tap Set for my mic and speak for 5 seconds.".into(),
-        });
+        out.push(Alert::warn(
+            "mic-quiet",
+            "Your microphone is quiet, so the accent will sound worse. Raise Mic sensitivity, or tap Set for my mic and speak for 5 seconds.",
+        ));
     }
     if i.clock_wrong {
-        out.push(Alert { key: "clock", text: "The date and time on this PC look wrong, so the license cannot be checked. Set the correct date and time.".into() });
+        out.push(Alert::bad("clock", "The date and time on this PC look wrong, so the license cannot be checked. Set the correct date and time."));
     }
     if i.license_needed {
-        out.push(Alert { key: "license", text: "You are not signed in, or your license has ended. Open ClearSpeak and sign in with the license from your admin.".into() });
+        out.push(Alert::bad("license", "You are not signed in, or your license has ended. Open ClearSpeak and sign in with the license from your admin."));
     }
     if i.engine_disconnected {
-        out.push(Alert { key: "engine-disconnected", text: "Lost contact with the ClearSpeak background engine. Reconnecting; audio keeps running if the engine is still alive.".into() });
+        out.push(Alert::bad(
+            "engine-disconnected",
+            "Lost contact with the ClearSpeak background engine. Reconnecting; audio keeps running if the engine is still alive.",
+        ));
     }
     if i.bvc_unavailable {
-        out.push(Alert { key: "bvc-unavailable", text: "Background voice removal could not start, so other voices are not being removed.".into() });
+        out.push(Alert::bad(
+            "bvc-unavailable",
+            "Background voice removal could not start, so other voices are not being removed. Fix: restart ClearSpeak; if it stays, pick another Background voices engine.",
+        ));
     }
     if i.bvc_stopped {
-        out.push(Alert { key: "bvc-stopped", text: "Background voice removal stopped responding and is off for this session. Restart ClearSpeak to fix it.".into() });
+        out.push(Alert::bad("bvc-stopped", "Background voice removal stopped responding and is off for this session. Restart ClearSpeak to fix it."));
     }
     if let Some(rtf) = i.accent_paused_rtf {
-        out.push(Alert {
-            key: "accent-paused",
-            text: format!("Accent is paused: this PC cannot keep up (load {rtf:.2}). You are heard in your own voice. Switch off Transcript or close other apps."),
-        });
+        out.push(Alert::warn(
+            "accent-paused",
+            format!("Accent is paused: this PC cannot keep up (load {rtf:.2}). You are heard in your own voice. Switch off Transcript or close other apps."),
+        ));
     }
     if let Some(reason) = &i.accent_unavailable {
-        out.push(Alert { key: "accent-unavailable", text: format!("Accent could not start: {reason}") });
+        out.push(Alert::bad("accent-unavailable", format!("Accent could not start: {reason}. Fix: restart ClearSpeak; if it stays, try Low CPU mode.")));
     }
     if let Some(pct) = i.exposure_pct {
         if pct >= EXPOSURE_LIMIT_PCT {
-            out.push(Alert {
-                key: "exposure-limit",
-                text: format!("Your ears have reached today's safe listening limit ({pct:.0}%). Lower the volume now and take a break from the headset when you can."),
-            });
+            out.push(Alert::bad(
+                "exposure-limit",
+                format!("Your ears have reached today's safe listening limit ({pct:.0}%). Lower the volume now and take a break from the headset when you can."),
+            ));
         } else if pct >= EXPOSURE_WARN_PCT {
-            out.push(Alert {
-                key: "exposure-warn",
-                text: format!("You have used {pct:.0}% of today's safe listening limit. Lower the volume a little, or take a short break."),
-            });
+            out.push(Alert::warn(
+                "exposure-warn",
+                format!("You have used {pct:.0}% of today's safe listening limit. Lower the volume a little, or take a short break."),
+            ));
         }
     }
     if i.cpu_struggling {
-        out.push(Alert { key: "cpu", text: "This PC is struggling; audio may crackle. Turn on Save CPU automatically in Advanced, or try Low CPU mode.".into() });
+        out.push(Alert::warn("cpu", "This PC is struggling; audio may crackle. Turn on Save CPU automatically in Advanced, or try Low CPU mode."));
+    }
+    if let Some(text) = &i.recording_problem {
+        out.push(Alert::warn("recording-side", text.clone()));
     }
     out
 }

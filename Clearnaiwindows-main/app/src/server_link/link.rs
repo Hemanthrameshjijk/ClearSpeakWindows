@@ -25,7 +25,8 @@ pub fn engine_started(log_dir: &std::path::Path, devices: &crate::shared::Device
     if !super::has_server() {
         return;
     }
-    outbox::add("error", events::error("engine.start", &format!("ClearSpeak {} started", crate::online_license::APP_VERSION)));
+    // A notice, not an error (before 0.3.4 it was sent as an "error" and counted as one in Reports).
+    outbox::add("status", events::error("engine.start", &format!("ClearSpeak {} started", crate::online_license::APP_VERSION)));
     if let Some(cause) = crate::crash::take_last_crash(log_dir) {
         outbox::add("error", events::error("crash", &cause));
     }

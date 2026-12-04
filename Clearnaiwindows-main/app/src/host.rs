@@ -263,8 +263,13 @@ impl AutoRecord {
         // The Admin Server may lock recording on or off; otherwise the agent's own switch.
         let on = crate::license_gate::locked_or(rules.record, settings.record_calls);
         self.call_id_now = calls.call_id().map(str::to_string);
-        self.caller_app_tick(host, on);
+        // The caller's side is also needed while a supervisor listens, recording on or off.
+        self.caller_app_tick(host, on || crate::server_link::listen::active());
         if self.armed != Some(on) {
+            if !on {
+                // The warning about the last recording no longer applies once recording is off.
+                crate::server_link::update_live(|l| l.recording_problem.clear());
+            }
             self.armed = Some(on);
             h.recorder.set_armed(on);
             h.transcript.set_preload(on);
@@ -399,9 +404,21 @@ impl AutoRecord {
                 }
             }
             Action::Stop => {
+                // Read before the stop: the writer resets the counts with the next recording.
+                let secs = h.recorder.recording_secs().unwrap_or(0);
+                let sound = h.recorder.side_sound_secs();
                 h.recorder.stop();
                 h.transcript.end_call();
-                crate::log_info!("[call] recording stopped: {}", self.stamp);
+                crate::log_info!("[call] recording stopped: {} ({secs} s; sound: agent {} s, caller {} s)", self.stamp, sound[0], sound[1]);
+                let check = crate::call_recorder::check_sides(secs, sound, crate::server_link::live().record_sides);
+                if let Some((kind, why)) = &check {
+                    crate::log_error!("[call] {why}");
+                    crate::server_link::outbox::add("error", crate::server_link::events::error(kind, why));
+                }
+                if secs >= crate::call_recorder::CHECK_AFTER_SECS {
+                    let text = check.map(|(kind, why)| crate::call_recorder::side_fix(kind, &why)).unwrap_or_default();
+                    crate::server_link::update_live(|l| l.recording_problem = text);
+                }
                 if let Some((stem, start_ms, call_id)) = self.recorded.take() {
                     crate::server_link::recordings::queue_call(&stem, start_ms, &call_id);
                 }
@@ -657,7 +674,7 @@ impl Host {
     /// Tells every window to close, then ends the process at once (see `sysutil::terminate_process`).
     fn quit(&self) -> ! {
         crate::log_info!("[clearspeakrt] engine quitting");
-        crate::server_link::outbox::add("error", crate::server_link::events::error("engine.stop", "ClearSpeak was closed"));
+        crate::server_link::outbox::add("status", crate::server_link::events::error("engine.stop", "ClearSpeak was closed"));
         // A call being recorded: finish its file so it plays to the end.
         self.handles.recorder.stop_and_wait(Duration::from_secs(2));
         for w in self.writers.lock().unwrap().iter() {
@@ -748,6 +765,11 @@ fn queue_device_switch(sw: Arc<dyn crate::shared::LiveDeviceSwitcher>, r: u8, id
         let (tx, rx) = std::sync::mpsc::channel::<SwitchJob>();
         let _ = thread::Builder::new().name("clearspeak-device-switch".into()).spawn(move || {
             while let Ok((sw, r, id)) = rx.recv() {
+                if matches!(r, role::PHYSICAL_MIC | role::VIRTUAL_SPEAKER_SOURCE) {
+                    // A new microphone or call audio source: the warning about the last recording's silent side
+                    // was about the old one (the next recording checks again).
+                    crate::server_link::update_live(|l| l.recording_problem.clear());
+                }
                 match r {
                     role::PHYSICAL_MIC => sw.set_physical_mic(id),
                     role::VIRTUAL_MIC_TARGET => sw.set_virtual_mic_target(id),
@@ -1309,6 +1331,7 @@ pub fn run_engine() {
                     }
                     // For the Admin Server's heartbeat and live listen (cheap stores; nothing reads them without one).
                     crate::server_link::listen::set_in_call(calls.in_call());
+                    crate::server_link::listen::set_line_open(calls.line(false).open());
                     crate::server_link::heartbeat::set_call_app(calls.call_app().unwrap_or(""));
                     auto_record.second(&host, &mut calls, &apps, vstate);
                 }

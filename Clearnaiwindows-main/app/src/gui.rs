@@ -1048,11 +1048,17 @@ fn refresh_alerts(state: &mut MainState) {
     input.license_needed =
         license_ready() && matches!(state.license_status, license::Status::Ended | license::Status::SignIn) && !state.clock_wrong;
     input.clock_wrong = state.clock_wrong;
+    let rec = h.server().recording_problem;
+    input.recording_problem = (!rec.is_empty()).then_some(rec);
     input.engine_disconnected = h.remote.as_ref().is_some_and(|r| !r.connected.load(Ordering::Relaxed));
     let alerts = crate::ui_logic::alerts(&input);
     for a in &alerts {
         if !state.logged_alerts.contains(&a.key) {
-            crate::log_error!("[clearspeakrt] ALERT: {}", a.text);
+            if a.warn {
+                crate::log_info!("[clearspeakrt] WARNING: {}", a.text);
+            } else {
+                crate::log_error!("[clearspeakrt] ALERT: {}", a.text);
+            }
             state.logged_alerts.push(a.key);
         }
     }

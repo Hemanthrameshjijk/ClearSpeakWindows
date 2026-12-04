@@ -1177,17 +1177,38 @@ fn narrow_layout(state: &MainState, win_w: f32) -> Element<'_, Message> {
     .into()
 }
 
-/// Red banner listing the current problems (nothing when there are none). Shown on every tab.
+/// The current problems (nothing when there are none), shown on every tab: errors in a red banner (something does
+/// not work), warnings in a yellow one (something to fix when you can). Each says what to do; each is also in the log.
 fn alert_banner(state: &MainState) -> Element<'_, Message> {
     let server = server_banner(state);
     if state.alerts.is_empty() {
         return server;
     }
-    let mut col = column![].spacing(4);
-    for a in &state.alerts {
-        col = col.push(text(format!("\u{26A0} {}", a.text)).size(13));
+    let mut out = column![].spacing(8);
+    for warn in [false, true] {
+        let mut col = column![].spacing(4);
+        let mut any = false;
+        for a in state.alerts.iter().filter(|a| a.warn == warn) {
+            col = col.push(text(format!("{} {}", if warn { "\u{25B2}" } else { "\u{26A0}" }, a.text)).size(13));
+            any = true;
+        }
+        if any {
+            let c = container(col).padding(10).width(Length::Fill);
+            out = out.push(if warn { c.style(warning_box) } else { c.style(container::danger) });
+        }
     }
-    column![container(col).padding(10).width(Length::Fill).style(container::danger), server].spacing(8).into()
+    out.push(server).into()
+}
+
+/// Yellow box for warnings (the theme's warning colour and its matching text colour).
+fn warning_box(theme: &iced::Theme) -> container::Style {
+    let p = theme.extended_palette();
+    container::Style {
+        background: Some(p.warning.base.color.into()),
+        text_color: Some(p.warning.base.text),
+        border: iced::border::rounded(6),
+        ..container::Style::default()
+    }
 }
 
 /// The Admin Server's notes: its messages (until dismissed), "Supervisor listening" and an update to install.
@@ -1409,7 +1430,8 @@ pub fn view_bar(state: &MainState) -> Element<'_, Message> {
 
     // An alert (accent paused, engine lost...) shows as a thin line under the controls.
     // The bar is one row high, so a problem (accent paused, engine lost...) shows as a red "!" at its right end; the
-    // full window has the details.
+    // full window has the details. Yellow when every problem is only a warning.
+    let alert_dot = if state.alerts.iter().all(|a| a.warn) { Color::from_rgb8(0xD9, 0x9A, 0x1E) } else { red() };
     let inner = if state.alerts.is_empty() {
         bar
     } else {
@@ -1420,7 +1442,7 @@ pub fn view_bar(state: &MainState) -> Element<'_, Message> {
                 .center_x(Length::Fixed(20.0))
                 .center_y(Length::Fixed(20.0))
                 .style(move |_| container::Style {
-                    background: Some(red().into()),
+                    background: Some(alert_dot.into()),
                     border: iced::Border { radius: 10.0.into(), ..Default::default() },
                     ..Default::default()
                 }),

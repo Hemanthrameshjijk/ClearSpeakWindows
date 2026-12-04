@@ -60,11 +60,14 @@ pub fn state_word(s: &EngineState, mic_stalled: bool, preshift_due: bool) -> &'s
     }
 }
 
-/// The reason behind an `error` state, in a few words for the admin. Pure.
-pub fn problem_text(s: &EngineState, mic_stalled: bool) -> Option<String> {
+/// The reason behind an `error` or `attention` state, in a few words for the admin (the Admin Server adds the fix).
+/// Pure.
+pub fn problem_text(s: &EngineState, mic_stalled: bool, preshift_due: bool) -> Option<String> {
     match (&s.problem, mic_stalled) {
         (Some(p), _) => Some(p.clone()),
         (None, true) => Some("the microphone sends no sound (unplugged, muted in Windows, or blocked by privacy settings)".into()),
+        (None, false) if preshift_due => Some("the pre-shift check your admin asks for is not done yet".into()),
+        (None, false) if s.lowend_step > 0 => Some(format!("the PC is struggling: ClearSpeak is saving CPU (step {})", s.lowend_step)),
         (None, false) => None,
     }
 }
@@ -235,13 +238,14 @@ fn report(client: &super::client::Client, id: &str, result: &Result<String, Stri
 fn beat(client: &super::client::Client, state: &EngineState, frames_before: Option<u64>) -> Duration {
     let policy_ver = super::policy::current().map_or(0, |p| p.ver);
     let stalled = mic_stalled(state, frames_before);
-    let word = state_word(state, stalled, super::live().preshift_due);
+    let preshift_due = super::live().preshift_due;
+    let word = state_word(state, stalled, preshift_due);
     let mut b = body(state, word, policy_ver, super::outbox::count(), license_exp());
     if let Some(u) = super::update::report() {
         b["update"] = u;
     }
     // Why it is an error, shown under "Error" on the Admin Server's Live agents page.
-    if let Some(p) = problem_text(state, stalled) {
+    if let Some(p) = problem_text(state, stalled, preshift_due) {
         b["problem"] = json!(p);
     }
     use std::sync::atomic::Ordering::Relaxed;
@@ -362,9 +366,11 @@ mod tests {
         let broken = EngineState { problem: Some("no virtual microphone".into()), lowend_step: 2, ..call.clone() };
         assert_eq!(state_word(&broken, false, true), "error");
         assert_eq!(state_word(&call, true, false), "error", "a stopped microphone");
-        assert_eq!(problem_text(&broken, false).as_deref(), broken.problem.as_deref());
-        assert!(problem_text(&call, true).unwrap().contains("microphone"));
-        assert_eq!(problem_text(&ok, false), None);
+        assert_eq!(problem_text(&broken, false, true).as_deref(), broken.problem.as_deref());
+        assert!(problem_text(&call, true, false).unwrap().contains("microphone"));
+        assert_eq!(problem_text(&ok, false, false), None);
+        assert!(problem_text(&call, false, true).unwrap().contains("pre-shift"), "attention says why");
+        assert!(problem_text(&EngineState { lowend_step: 2, ..call.clone() }, false, false).unwrap().contains("saving CPU (step 2)"));
         assert!(mic_stalled(&ok, Some(100)));
         assert!(!mic_stalled(&ok, Some(90)));
         assert!(!mic_stalled(&ok, None), "nothing to compare with yet");

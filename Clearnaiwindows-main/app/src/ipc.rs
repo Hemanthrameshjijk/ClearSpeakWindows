@@ -209,6 +209,8 @@ pub struct ServerWire {
     pub record_method: Option<u8>,
     /// Days recordings and transcripts stay on the PC, when the admin sets it; 0 = the PC's own setting.
     pub keep_days: u32,
+    /// The last recording had a silent side: the reason and the fix, shown as a warning ("" = fine).
+    pub recording_problem: String,
 }
 
 /// How the link to the Admin Server is doing (`server_link::conn`).

@@ -138,6 +138,8 @@ pub struct LiveAudioSwitcher {
     /// only. Never runs at the same time as `speaker_capture`.
     app_capture: Mutex<Option<audio_io::app_loopback::AppLoopbackTap>>,
     caller_from_app: Arc<std::sync::atomic::AtomicU32>,
+    /// The call app process whose sound could not be copied (reported to the Admin Server once per process).
+    app_capture_failed: std::sync::atomic::AtomicU32,
 
     mic_in_swap: SwapConsumer,
     mic_out_swap: SwapProducer,
@@ -384,7 +386,13 @@ impl LiveDeviceSwitcher for LiveAudioSwitcher {
                         self.caller_from_app.store(p, Ordering::Relaxed);
                         crate::log_info!("[device] caller captured from the call app (process {p}): recorded and transcribed, not replayed");
                     }
-                    Err(e) => crate::log_error!("[device] could not capture the call app's sound (process {p}): {e:#}"),
+                    Err(e) => {
+                        crate::log_error!("[device] could not capture the call app's sound (process {p}): {e:#}");
+                        if self.app_capture_failed.swap(p, Ordering::Relaxed) != p {
+                            let why = format!("Windows refused to copy the call app's sound, so the caller is not recorded ({e:#})");
+                            crate::server_link::outbox::add("error", crate::server_link::events::error("recording.caller_capture", &why));
+                        }
+                    }
                 }
             }
             (None, Some(_)) => self.stop_app_capture(),
@@ -1141,6 +1149,7 @@ pub fn start(
         real_speaker_output_id: Mutex::new(real_speaker_output_id.map(str::to_string)),
         app_capture: Mutex::new(None),
         caller_from_app: handles.caller_from_app.clone(),
+        app_capture_failed: std::sync::atomic::AtomicU32::new(0),
         mic_in_swap,
         mic_out_swap,
         monitor_out_swap,
