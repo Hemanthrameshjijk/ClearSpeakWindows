@@ -1681,6 +1681,10 @@ fn spawn_speaker_pipeline(
             let mut drift = dsp_core::DriftCompensator::new();
             let mut synced = vec![0.0f32; FRAME_SAMPLES];
             let sync_clock = Instant::now();
+            // Each switch fades over one frame when it changes, so turning a feature on or off while the caller talks
+            // (the agent, the admin's rules, or the CPU saver) does not click.
+            let (mut sw_noise, mut sw_bvc, mut sw_studio, mut sw_shock) =
+                (dsp_core::SmoothSwitch::new(), dsp_core::SmoothSwitch::new(), dsp_core::SmoothSwitch::new(), dsp_core::SmoothSwitch::new());
             loop {
                 let trimmed = pull_frame_blocking(&speaker_in, &mut frame, &handles.speaker_counters);
                 if trimmed > 0 {
@@ -1708,19 +1712,23 @@ fn spawn_speaker_pipeline(
                     last_studio_preset = current_preset;
                 }
 
-                run_if_enabled(noise_stage.as_mut(), &handles.speaker_noise, &mut frame);
                 let perf = handles.perf_step.load();
-                if !crate::perf_governor::skip_speaker_bvc(perf) {
-                    run_if_enabled(bvc_stage.as_mut(), &handles.speaker_bvc, &mut frame);
-                }
+                let bvc_on = handles.speaker_bvc.is_on() && !crate::perf_governor::skip_speaker_bvc(perf);
+                // DeepFilterNet removes the noise itself: RNNoise before it as well made the caller about 6 dB quieter
+                // and less clear (measured: app/src/speaker_check.rs). Noise removal waits while it runs.
+                let deep_filter = bvc_on && handles.speaker_bvc_backend.load() == tse_engine::SpeakerBvcBackend::DeepFilter.to_index();
+                sw_noise.run(handles.speaker_noise.is_on() && !deep_filter, &mut frame, |f| noise_stage.process(f));
+                sw_bvc.run(bvc_on, &mut frame, |f| bvc_stage.process(f));
                 // Tap only: the caller's words for the transcript, after cleanup and before the tone shaping.
                 caller_transcript.process(&mut frame);
-                if !crate::perf_governor::skip_studio(perf) {
-                    run_if_enabled(studio_stage.as_mut(), &handles.speaker_studio, &mut frame);
-                }
-                if handles.speaker_shock_guard.is_on() {
-                    shock.process(&mut frame);
-                    ceiling.process(&mut frame);
+                let studio_on = handles.speaker_studio.is_on() && !crate::perf_governor::skip_studio(perf);
+                sw_studio.run(studio_on, &mut frame, |f| studio_stage.process(f));
+                let guard_on = handles.speaker_shock_guard.is_on();
+                sw_shock.run(guard_on, &mut frame, |f| {
+                    shock.process(f);
+                    ceiling.process(f);
+                });
+                if guard_on {
                     let ev = shock.events();
                     if ev > shocks_seen {
                         handles.exposure.shocks.fetch_add(ev - shocks_seen, Ordering::Relaxed);

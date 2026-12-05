@@ -18,7 +18,10 @@ pub fn call_summary(s: &crate::call_log::CallSummary) -> Value {
         "end": s.end_ms,
         "duration_s": s.duration_s,
         "apps": s.apps,
-        "features_pct": {"nc": pct(NC), "bvc": pct(BVC), "accent": pct(ACCENT)},
+        "features_pct": {"nc": pct(NC), "bvc": pct(BVC), "accent": pct(ACCENT),
+                         // The speaker side (what the agent hears): how much of the call each was really working.
+                         "call_audio": pct("caller audio"), "spk_nc": pct("caller noise"), "spk_bvc": pct("caller voices (BVC)"),
+                         "spk_studio": pct("caller studio"), "echo": pct("echo removal"), "shock": pct("loud-sound protection")},
         "switches": s.switches,
         "accent_voice": value("accent voice"),
         "mic": value("microphone"),
@@ -112,14 +115,16 @@ mod tests {
             end_ms: 61_000,
             duration_s: 60,
             apps: vec!["ms-teams.exe".into()],
-            features_pct: vec![(NC.into(), 100), (BVC.into(), 50), (ACCENT.into(), 0), ("monitor".into(), 0)],
+            features_pct: vec![(NC.into(), 100), (BVC.into(), 50), (ACCENT.into(), 0), ("monitor".into(), 0), ("caller audio".into(), 100),
+                               ("caller noise".into(), 100), ("loud-sound protection".into(), 100), ("echo removal".into(), 40)],
             switches: vec![crate::call_log::Switch { name: "accent".into(), from: "on".into(), to: "off".into(), at_s: 5 }],
             values: vec![("accent voice".into(), "American male 2".into()), ("microphone".into(), "Headset".into())],
         };
         let v = call_summary(&s);
         assert_eq!(v["call_id"], "c1");
         assert_eq!(v["duration_s"], 60);
-        assert_eq!(v["features_pct"], json!({"nc": 100, "bvc": 50, "accent": 0}));
+        assert_eq!(v["features_pct"], json!({"nc": 100, "bvc": 50, "accent": 0, "call_audio": 100, "spk_nc": 100, "spk_bvc": null,
+                                             "spk_studio": null, "echo": 40, "shock": 100}), "the speaker side too; null = not measured");
         assert_eq!(v["switches"][0]["at_s"], 5);
         assert_eq!(v["accent_voice"], "American male 2");
         assert_eq!(v["mic"], "Headset");

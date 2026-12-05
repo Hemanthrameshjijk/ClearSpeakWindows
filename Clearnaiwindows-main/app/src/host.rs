@@ -894,11 +894,57 @@ fn perf_second(h: &EngineHandles, g: &mut crate::perf_governor::Governor, last: 
 /// The engine side of the listening-exposure meter: restores the shift at start-up, feeds the speaker pipeline the
 /// current ear offset (headset rating + Windows volume) once a second, saves every minute and starts a new shift
 /// after a long break.
+/// Whether the caller's sound went through the speaker path (cleaned and played) since the last time `last` was
+/// looked at: its frame count moved, and it is not the call app's own sound copied only for recording.
+fn caller_path_running(h: &EngineHandles, last: &std::sync::atomic::AtomicU64) -> bool {
+    let frames = h.speaker_counters.frames_processed.load(Ordering::Relaxed);
+    let before = last.swap(frames, Ordering::Relaxed);
+    before != u64::MAX && before != frames && h.caller_from_app.load(Ordering::Relaxed) == 0
+}
+
+/// The speaker side for the heartbeat.
+fn speaker_state(host: &Host) -> crate::server_link::heartbeat::SpeakerState {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let h = &host.handles;
+    let on = caller_path_running(h, &LAST);
+    let source = if h.caller_from_app.load(Ordering::Relaxed) != 0 {
+        "copied from the call app (recorded only, not cleaned)".to_string()
+    } else {
+        let s = host.settings.lock().unwrap_or_else(|p| p.into_inner());
+        match (&s.virtual_speaker_source_id, s.call_audio_on) {
+            (_, false) | (None, _) => String::new(),
+            (Some(id), true) if crate::driver_speaker::is_driver_speaker(id) => "ClearSpeak Speaker".to_string(),
+            (Some(_), true) => "audio device".to_string(),
+        }
+    };
+    let model = h.speaker_bvc_backend.load();
+    crate::server_link::heartbeat::SpeakerState {
+        on,
+        source,
+        nc: h.speaker_noise.is_on(),
+        bvc: h.speaker_bvc.is_on() && model != tse_engine::SpeakerBvcBackend::Off.to_index(),
+        bvc_model: crate::diag::speaker_bvc_backend_name(model).to_string(),
+        studio: h.speaker_studio.is_on(),
+        echo: h.echo_cancel.is_on(),
+        shock: h.speaker_shock_guard.is_on(),
+    }
+}
+
+/// Caller-side switches: counted in a call only while the caller's sound really goes through them.
+const CALLER_SIDE: [&str; 5] = ["caller noise", "caller voices (BVC)", "caller studio", "loud-sound protection", "echo removal"];
+
 /// Every switch and setting, for the per-call log (`call_log`).
 fn call_features(h: &EngineHandles) -> Vec<crate::call_log::Feature> {
     use crate::call_log::Feature;
-    let mut f: Vec<Feature> =
-        h.toggles().iter().zip(crate::diag::TOGGLE_NAMES).map(|(t, name)| Feature::switch(name, t.is_on())).collect();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let caller = caller_path_running(h, &LAST);
+    let mut f: Vec<Feature> = h
+        .toggles()
+        .iter()
+        .zip(crate::diag::TOGGLE_NAMES)
+        .map(|(t, name)| Feature::switch(name, t.is_on() && (caller || !CALLER_SIDE.contains(&name))))
+        .collect();
+    f.push(Feature::switch("caller audio", caller));
     f.extend(h.presets().iter().zip(crate::diag::PRESET_NAMES).map(|(p, name)| Feature::value(name, p.load().to_string())));
     let voice = h.accent.voice();
     f.push(Feature::switch("accent", voice > 0));
@@ -1140,6 +1186,7 @@ pub fn run_engine() {
             crate::server_link::link::spawn(Box::new(move || {
                 let h = &host.handles;
                 let voice = h.accent.voice();
+                let speaker = speaker_state(&host);
                 crate::server_link::heartbeat::EngineState {
                     problem: engine_problem(&host),
                     mic_on: h.mic_master_enabled.is_on(),
@@ -1151,6 +1198,7 @@ pub fn run_engine() {
                     bvc: h.mic_bvc.is_on(),
                     accent: voice > 0,
                     accent_voice: if voice == 0 { String::new() } else { accent_onnx::VOICE_NAMES.get(voice as usize - 1).copied().unwrap_or("").to_string() },
+                    speaker,
                 }
             }));
         }

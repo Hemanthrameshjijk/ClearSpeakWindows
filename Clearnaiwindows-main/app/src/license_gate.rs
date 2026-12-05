@@ -185,7 +185,16 @@ pub fn speaker_wanted(rules: &Rules, allowed: Allowed, s: &Settings, spk_bvc_ok:
 /// (`prev` locked, now the agent's) the switch goes back to the agent's own setting. Unlocked switches are left alone.
 pub fn apply_speaker_locks(h: &crate::shared::EngineHandles, rules: &Rules, prev: &Rules, allowed: Allowed, s: &Settings) {
     use tse_engine::SpeakerBvcBackend;
-    let spk_ok = match SpeakerBvcBackend::from_index(s.speaker_bvc_backend) {
+    let mut backend = SpeakerBvcBackend::from_index(s.speaker_bvc_backend);
+    // Locked on while no model was ever picked on this PC (the default): use Hush, or DeepFilterNet if Hush cannot run,
+    // as the agent's own switch does. Without this "On, locked" did nothing on a new PC.
+    if rules.speaker_bvc == Mode::On && backend == SpeakerBvcBackend::Off {
+        backend = locked_on_backend(h.speaker_bvc_available, h.speaker_deep_filter_available);
+        if backend != SpeakerBvcBackend::Off && h.speaker_bvc_backend.load() != backend.to_index() {
+            h.speaker_bvc_backend.store(backend.to_index());
+        }
+    }
+    let spk_ok = match backend {
         SpeakerBvcBackend::Off => false,
         SpeakerBvcBackend::Hush => h.speaker_bvc_available,
         SpeakerBvcBackend::DeepFilter => h.speaker_deep_filter_available,
@@ -203,6 +212,19 @@ pub fn apply_speaker_locks(h: &crate::shared::EngineHandles, rules: &Rules, prev
         if (*now != Mode::Agent || *before != Mode::Agent) && t.is_on() != w {
             t.set(w);
         }
+    }
+}
+
+/// The caller background-voice model to use when the admin locks it on and none was picked: Hush, else DeepFilterNet,
+/// else Off (neither can run on this PC). Pure.
+pub fn locked_on_backend(hush_ok: bool, deep_filter_ok: bool) -> tse_engine::SpeakerBvcBackend {
+    use tse_engine::SpeakerBvcBackend as B;
+    if hush_ok {
+        B::Hush
+    } else if deep_filter_ok {
+        B::DeepFilter
+    } else {
+        B::Off
     }
 }
 
@@ -311,5 +333,13 @@ mod tests {
         h.mic_noise.set(false);
         restore(&h, all, all, &s);
         assert!(!h.mic_noise.is_on());
+    }
+
+    #[test]
+    fn locked_on_picks_a_model_that_can_run() {
+        use tse_engine::SpeakerBvcBackend as B;
+        assert_eq!(locked_on_backend(true, true), B::Hush);
+        assert_eq!(locked_on_backend(false, true), B::DeepFilter);
+        assert_eq!(locked_on_backend(false, false), B::Off);
     }
 }

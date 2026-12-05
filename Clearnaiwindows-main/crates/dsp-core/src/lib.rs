@@ -117,6 +117,51 @@ pub fn run_if_enabled(stage: &mut dyn Stage, toggle: &StageToggle, frame: &mut [
     }
 }
 
+/// A switch that fades instead of jumping. When `on` is the same as last frame it simply runs `process` (or not);
+/// on the frame where it changes it runs `process` once and blends from the untouched sound to the processed one
+/// (switching on) or back (switching off) across that 10 ms frame. A stage that delays the sound (DeepFilterNet looks
+/// a few ms ahead) or changes its level would otherwise click when switched while someone talks.
+pub struct SmoothSwitch {
+    was: Option<bool>,
+    dry: Vec<f32>,
+}
+
+impl SmoothSwitch {
+    pub fn new() -> Self {
+        Self { was: None, dry: Vec::with_capacity(FRAME_SAMPLES) }
+    }
+
+    pub fn run(&mut self, on: bool, frame: &mut [f32], process: impl FnOnce(&mut [f32])) {
+        let was = self.was.replace(on).unwrap_or(on);
+        if on == was {
+            if on {
+                process(frame);
+            }
+            return;
+        }
+        self.dry.clear();
+        self.dry.extend_from_slice(frame); // within the capacity reserved in new(): no allocation for a normal frame
+        process(frame);
+        crossfade(&self.dry, frame, on);
+    }
+}
+
+impl Default for SmoothSwitch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Blends `wet` in place with `dry` across the frame: from dry to wet when `to_wet`, else from wet to dry.
+pub fn crossfade(dry: &[f32], wet: &mut [f32], to_wet: bool) {
+    let n = wet.len().max(1) as f32;
+    for (i, (w, d)) in wet.iter_mut().zip(dry).enumerate() {
+        let t = (i as f32 + 0.5) / n;
+        let g = if to_wet { t } else { 1.0 - t };
+        *w = d + (*w - d) * g;
+    }
+}
+
 /// Fixed frame size (samples per channel per callback) the whole pipeline
 /// is built around. 480 samples @ 48kHz = 10ms, matching RNNoise/DeepFilterNet's
 /// native frame size so no internal resampling/re-framing is needed at the

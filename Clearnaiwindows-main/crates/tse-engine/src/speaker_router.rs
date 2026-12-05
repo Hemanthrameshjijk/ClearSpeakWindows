@@ -53,6 +53,10 @@ pub struct SpeakerBvcRouterStage {
     backend: SharedPreset,
     hush: Box<dyn Stage>,
     deep_filter: Box<dyn Stage>,
+    /// The backend that ran last frame, and room for its last output: a switch fades from the old backend's sound to
+    /// the new one's over one frame (DeepFilterNet delays the sound a little; a hard switch clicks).
+    last: Option<SpeakerBvcBackend>,
+    old: Vec<f32>,
 }
 
 impl SpeakerBvcRouterStage {
@@ -63,7 +67,24 @@ impl SpeakerBvcRouterStage {
     /// and only cloned here, so the GUI's write side and this stage's read
     /// side observe the same atomic.
     pub fn new(selector: SharedPreset, hush: Box<dyn Stage>, deep_filter: Box<dyn Stage>) -> Self {
-        Self { backend: selector, hush, deep_filter }
+        Self { backend: selector, hush, deep_filter, last: None, old: Vec::with_capacity(dsp_core::FRAME_SAMPLES) }
+    }
+}
+
+impl SpeakerBvcRouterStage {
+    fn run_frame(&mut self, b: SpeakerBvcBackend, frame: &mut [f32]) {
+        match b {
+            SpeakerBvcBackend::Off => {}
+            SpeakerBvcBackend::Hush => self.hush.process(frame),
+            SpeakerBvcBackend::DeepFilter => self.deep_filter.process(frame),
+        }
+    }
+
+    /// Runs backend `b` on the saved copy (`old`).
+    fn run_on_old(&mut self, b: SpeakerBvcBackend) {
+        let mut old = std::mem::take(&mut self.old);
+        self.run_frame(b, &mut old);
+        self.old = old;
     }
 }
 
@@ -73,11 +94,17 @@ impl Stage for SpeakerBvcRouterStage {
     }
 
     fn process(&mut self, frame: &mut [f32]) {
-        match SpeakerBvcBackend::from_index(self.backend.load()) {
-            SpeakerBvcBackend::Off => {}
-            SpeakerBvcBackend::Hush => self.hush.process(frame),
-            SpeakerBvcBackend::DeepFilter => self.deep_filter.process(frame),
+        let now = SpeakerBvcBackend::from_index(self.backend.load());
+        let before = self.last.replace(now).unwrap_or(now);
+        if before != now {
+            self.old.clear();
+            self.old.extend_from_slice(frame);
+            self.run_on_old(before);
+            self.run_frame(now, frame);
+            dsp_core::crossfade(&self.old, frame, true);
+            return;
         }
+        self.run_frame(now, frame);
     }
 }
 
@@ -149,19 +176,24 @@ mod tests {
     }
 
     #[test]
-    fn switching_backend_live_via_the_selector_takes_effect_immediately() {
+    fn switching_backend_live_fades_over_one_frame_then_takes_full_effect() {
         let selector = SharedPreset::new(SpeakerBvcBackend::Off.to_index());
         let mut router = SpeakerBvcRouterStage::new(selector.clone(), Box::new(AddOne), Box::new(AddHundred));
-        let mut frame = [0.0f32];
-        router.process(&mut frame);
-        assert_eq!(frame, [0.0]);
+        let run = |router: &mut SpeakerBvcRouterStage| {
+            let mut frame = [0.0f32; 4];
+            router.process(&mut frame);
+            frame
+        };
+        assert_eq!(run(&mut router), [0.0; 4]);
 
         selector.store(SpeakerBvcBackend::Hush.to_index());
-        router.process(&mut frame);
-        assert_eq!(frame, [1.0]);
+        let fade = run(&mut router);
+        assert!(fade.windows(2).all(|w| w[0] < w[1]) && fade[0] > 0.0 && fade[3] < 1.0, "off -> Hush fades in: {fade:?}");
+        assert_eq!(run(&mut router), [1.0; 4], "then Hush only");
 
         selector.store(SpeakerBvcBackend::DeepFilter.to_index());
-        router.process(&mut frame);
-        assert_eq!(frame, [101.0]);
+        let fade = run(&mut router);
+        assert!(fade.windows(2).all(|w| w[0] < w[1]) && fade[0] > 1.0 && fade[3] < 100.0, "Hush -> DeepFilterNet blends: {fade:?}");
+        assert_eq!(run(&mut router), [100.0; 4], "then DeepFilterNet only");
     }
 }

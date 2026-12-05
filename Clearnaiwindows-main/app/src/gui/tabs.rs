@@ -2316,6 +2316,13 @@ fn call_audio_tab(state: &MainState) -> Element<'_, Message> {
     if let Some(n) = note {
         col = col.push(n);
     }
+    if state.settings.speaker_bvc_on && selected == tse_engine::SpeakerBvcBackend::DeepFilter {
+        col = col.push(
+            text("DeepFilterNet removes the caller's noise too, so Noise removal rests while it runs (both together made the caller quieter).")
+                .size(12)
+                .color(t.muted),
+        );
+    }
     // Strength only matters for Hush (DeepFilterNet and Off ignore it).
     if selected == tse_engine::SpeakerBvcBackend::Hush {
         col = col.push(select_row(

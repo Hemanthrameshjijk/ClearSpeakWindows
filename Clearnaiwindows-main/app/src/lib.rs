@@ -61,6 +61,9 @@ pub mod engine;
 pub mod host;
 #[cfg(windows)]
 pub mod remote;
+/// Every speaker-side combination on a test call (run by hand: see the file).
+#[cfg(all(windows, test))]
+mod speaker_check;
 
 /// Non-Windows stand-in: there is no engine to talk to, so every call is a no-op.
 #[cfg(not(windows))]

@@ -44,6 +44,22 @@ pub struct EngineState {
     pub mic_frames: u64,
     /// The CPU-saving step (0 = none).
     pub lowend_step: u8,
+    /// The speaker side (what the agent hears).
+    pub speaker: SpeakerState,
+}
+
+/// The speaker side for the Admin Server: whether the caller's sound is being cleaned and played now (`on`), where it
+/// comes from, and each caller-side switch.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeakerState {
+    pub on: bool,
+    pub source: String,
+    pub nc: bool,
+    pub bvc: bool,
+    pub bvc_model: String,
+    pub studio: bool,
+    pub echo: bool,
+    pub shock: bool,
 }
 
 /// The heartbeat's `state`: `error` when something is broken, `attention` when the agent has something to do or the
@@ -147,6 +163,8 @@ pub fn body(s: &EngineState, state: &str, policy_ver: u64, outbox: usize, licens
         "in_call": s.in_call,
         "call_app": s.call_app,
         "features": {"nc": s.nc, "bvc": s.bvc, "accent": s.accent},
+        "speaker": {"on": s.speaker.on, "source": s.speaker.source, "nc": s.speaker.nc, "bvc": s.speaker.bvc, "bvc_model": s.speaker.bvc_model,
+                    "studio": s.speaker.studio, "echo": s.speaker.echo, "shock": s.speaker.shock},
         "accent_voice": s.accent_voice,
         "policy_ver": policy_ver,
         "outbox": outbox,
@@ -383,6 +401,7 @@ mod tests {
         let b = body(&s, state_word(&s, false, false), 17, 3, 1_796_000_000);
         assert_eq!(b["state"], "in_call");
         assert_eq!(b["features"], json!({"nc": true, "bvc": false, "accent": true}));
+        assert_eq!(b["speaker"]["on"], json!(false), "the speaker side is always sent (all off by default)");
         assert_eq!(b["policy_ver"], 17);
         assert_eq!(b["outbox"], 3);
         let r: Reply = serde_json::from_str(
