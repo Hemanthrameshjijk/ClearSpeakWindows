@@ -233,6 +233,10 @@ pub struct Settings {
     /// its own files, starting and stopping with the call (`call_session`). Default ON, also for older files.
     #[serde(default = "default_true")]
     pub record_calls: bool,
+    /// After each recorded call, fill the CRM form from its transcript on this PC (`call_form`), for the agent to
+    /// check and copy. Default ON, also for older files (it does nothing until the form model is installed).
+    #[serde(default = "default_true")]
+    pub call_form_on: bool,
     /// How a call's start and end are found (Call recording tab): 1 = the VICIdial agent screen in the browser (no
     /// password), 2 = the caller's voice (falls back to the microphone), 3 = the VICIdial API (needs an API user and
     /// password). See `call_session::METHOD_*`. Default 2.
@@ -398,6 +402,7 @@ impl Default for Settings {
             transcript_on: false,
             transcript_keep_days: crate::transcript_files::DEFAULT_KEEP_DAYS,
             record_calls: true,
+            call_form_on: true,
             record_method: crate::call_session::METHOD_VOICE,
             cpu_limit_tenths: default_cpu_limit(),
             vicidial_url: String::new(),

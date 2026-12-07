@@ -19,11 +19,11 @@ pub fn keep_days(name: &str) -> u32 {
     KEEP_NAMES.iter().position(|&n| n == name).map_or(DEFAULT_KEEP_DAYS, |i| KEEP_DAYS[i])
 }
 
-/// A file the app wrote: `<date>_call*.txt|jsonl|wav` (a call's transcript and recording), `transcript-<n>.txt`
-/// (older per-session files) or `transcript-export-<n>.txt`.
+/// A file the app wrote: `<date>_call*.txt|jsonl|wav|form.json` (a call's transcript, recording and CRM form),
+/// `transcript-<n>.txt` (older per-session files) or `transcript-export-<n>.txt`.
 pub fn is_transcript_file(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    if n.ends_with(".wav") {
+    if n.ends_with(".wav") || n.ends_with(".form.json") {
         return n.contains("_call");
     }
     let ext_ok = n.ends_with(".txt") || n.ends_with(".jsonl");
@@ -81,6 +81,8 @@ pub struct RecentRecording {
     pub modified: SystemTime,
     /// Length from the WAV header's byte rate (0 when the header cannot be read).
     pub secs: u64,
+    /// The call's CRM form: its status ("pending", "done", "failed", "unavailable", "reviewed"), None without one.
+    pub form: Option<String>,
 }
 
 /// Seconds of audio in a WAV file of `bytes` with this 44-byte `header` (PCM). 0 when it is not a WAV header. Pure.
@@ -109,12 +111,16 @@ pub fn recent_recordings(dir: &Path, n: usize) -> Vec<RecentRecording> {
                 name: p.file_stem()?.to_string_lossy().into_owned(),
                 modified: meta.modified().ok()?,
                 secs,
+                form: None,
                 path: p,
             })
         })
         .collect();
     out.sort_by(|a, b| b.modified.cmp(&a.modified));
     out.truncate(n);
+    for r in &mut out {
+        r.form = crate::call_form::status_of(&crate::call_form::form_path(&r.path));
+    }
     out
 }
 
@@ -168,6 +174,8 @@ mod tests {
         assert!(!is_transcript_file("ringtone.wav"));
         assert!(!is_transcript_file("transcript-1.wav"));
         assert!(!is_transcript_file("2026-11-26_09-41-05_call.docx"));
+        assert!(is_transcript_file("2026-11-26_09-41-05_call_eyeBeam.form.json"), "the call's CRM form goes with it");
+        assert!(!is_transcript_file("call_form.json"), "the BPO's form definition is not a call file");
     }
 
     #[test]

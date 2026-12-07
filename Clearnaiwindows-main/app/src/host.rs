@@ -202,6 +202,11 @@ struct AutoRecord {
     recorded_id_taken: bool,
     /// The id of the call `call_log` sees now: a recording started during it takes the same id.
     call_id_now: Option<String>,
+    /// Calls that ended (their files without extension, and when): their CRM form is filled once the transcript's last
+    /// lines are written (`call_form`).
+    form_due: Vec<(std::path::PathBuf, std::time::Instant)>,
+    /// Fills the call forms between calls; started with the first form.
+    forms: Option<crate::call_form::Worker>,
 }
 
 /// The call app let go of the microphone (hold, or the call ended): keep capturing its sound this long, so a hold
@@ -343,6 +348,22 @@ impl AutoRecord {
                 }
             }
         }
+        // Call forms: once a finished call's transcript is written (or after a minute at most), its form is filled
+        // between calls. Not when the agent switched forms off, or the call has no transcript (transcription off).
+        if !self.form_due.is_empty() {
+            let written = h.transcript.pending() == 0;
+            for (stem, t0) in std::mem::take(&mut self.form_due) {
+                let waited = t0.elapsed();
+                if !((waited >= Duration::from_secs(3) && written) || waited >= Duration::from_secs(60)) {
+                    self.form_due.push((stem, t0));
+                } else if settings.call_form_on && asr_onnx::pipeline::stem_with(&stem, "jsonl").exists() {
+                    self.forms.get_or_insert_with(crate::call_form::Worker::start).queue(&stem);
+                }
+            }
+        }
+        if let Some(w) = &self.forms {
+            w.set_in_call(self.session.recording());
+        }
         if self.call_mode_off_pending && self.transcript_off_from.is_none() && !self.session.recording() && h.transcript.pending() == 0 {
             self.call_mode_off_pending = false;
             h.transcript.set_call_mode(false);
@@ -421,6 +442,7 @@ impl AutoRecord {
                 }
                 if let Some((stem, start_ms, call_id)) = self.recorded.take() {
                     crate::server_link::recordings::queue_call(&stem, start_ms, &call_id);
+                    self.form_due.push((stem, std::time::Instant::now()));
                 }
                 if self.transcript_auto {
                     self.transcript_off_from = Some(std::time::Instant::now());

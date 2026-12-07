@@ -2542,21 +2542,78 @@ fn recent_recordings_list<'a>(state: &'a MainState, t: &style::Tokens) -> Elemen
     }
     for r in &state.recent_recordings {
         let len = if r.secs == 0 { String::new() } else { format!("{}:{:02}", r.secs / 60, r.secs % 60) };
-        col = col.push(
-            row![
-                text(r.name.clone()).size(13).width(Length::Fill),
-                text(len).size(13).color(t.muted),
-                btn(text("Play").size(13)).padding([6, 14]).on_press(Message::PlayRecording(r.path.clone())).style(style::outline),
-                btn(text("Show in folder").size(13)).padding([6, 14]).on_press(Message::ShowRecording(r.path.clone())).style(style::outline),
-            ]
-            .spacing(12)
-            .align_y(iced::Alignment::Center),
-        );
+        let mut line = row![
+            text(r.name.clone()).size(13).width(Length::Fill),
+            text(len).size(13).color(t.muted),
+            btn(text("Play").size(13)).padding([6, 14]).on_press(Message::PlayRecording(r.path.clone())).style(style::outline),
+            btn(text("Show in folder").size(13)).padding([6, 14]).on_press(Message::ShowRecording(r.path.clone())).style(style::outline),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+        // The call's CRM form: being filled (between calls), ready to check, or checked.
+        if let Some(status) = r.form.as_deref() {
+            let (label, open) = match status {
+                "pending" => ("Form: filling...", false),
+                "reviewed" => ("Form (checked)", true),
+                "done" => ("Form: check", true),
+                _ => ("Form (partial)", true),
+            };
+            let b = btn(text(label).size(13)).padding([6, 14]).style(if status == "done" { style::primary } else { style::outline });
+            line = line.push(if open { b.on_press(Message::OpenCallForm(r.path.clone())) } else { b });
+        }
+        col = col.push(line);
     }
     if let Some(note) = &state.recording_note {
         col = col.push(text(note.as_str()).size(12).color(t.warning));
     }
     col.into()
+}
+
+/// One call's CRM form, filled from its transcript on this PC: every field can be corrected, then saved as checked
+/// and copied for the CRM.
+fn call_form_panel<'a>(f: &'a crate::call_form::Shown, note: Option<&'a String>, t: &style::Tokens) -> Element<'a, Message> {
+    let name = f.path.file_name().map(|n| n.to_string_lossy().trim_end_matches(".form.json").to_string()).unwrap_or_default();
+    let (about, warn) = match (f.reviewed, f.status.as_str()) {
+        (true, _) => ("Checked by you. Change anything and save again.".to_string(), false),
+        (_, "done") => ("Filled from the call. Check every field before you use it, the email above all.".to_string(), false),
+        (_, "pending") => ("Being filled: this is done between calls.".to_string(), false),
+        _ => (
+            format!("Only phone, email, ZIP and state could be found{}.", f.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default()),
+            true,
+        ),
+    };
+    let mut col = column![
+        row![
+            text("Call form").size(15).font(bold()).width(Length::Fill),
+            btn(text("Close").size(13)).padding([6, 14]).on_press(Message::CloseCallForm).style(style::outline),
+        ]
+        .align_y(iced::Alignment::Center),
+        text(name).size(12).color(t.muted),
+        text(about).size(13).color(if warn { t.warning } else { t.muted }),
+    ]
+    .spacing(8);
+    for (i, ((_, label, value), options)) in f.rows.iter().zip(&f.options).enumerate() {
+        let hint = if options.is_empty() { String::new() } else { options.join(" / ") };
+        col = col.push(
+            row![
+                text(label.as_str()).size(13).width(Length::Fixed(160.0)),
+                text_input(&hint, value).on_input(move |v| Message::CallFormEdit(i, v)).padding([6, 10]).size(13),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center),
+        );
+    }
+    col = col.push(
+        row![
+            btn(text("Save as checked").size(13)).padding([8, 16]).on_press(Message::SaveCallForm).style(style::primary),
+            btn(text("Copy all").size(13)).padding([8, 16]).on_press(Message::CopyCallForm).style(style::outline),
+        ]
+        .spacing(12),
+    );
+    if let Some(n) = note {
+        col = col.push(text(n.as_str()).size(12).color(t.muted));
+    }
+    container(col).padding(14).style(style::soft_box).into()
 }
 
 /// Call recording: on/off, and which of the three ways finds where each call starts and ends.
@@ -2597,6 +2654,26 @@ fn recording_tab(state: &MainState) -> Element<'_, Message> {
         }
         None if record_now => col = col.push(text("Waiting for a call.").size(13).color(t.muted)),
         None => {}
+    }
+    col = col.push(
+        row![
+            column![
+                text("Fill the call form").size(14).font(bold()),
+                text("After each call, the CRM form is filled from the transcript on this PC, for you to check and copy.")
+                    .size(12)
+                    .color(t.muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(s.call_form_on).on_toggle(Message::ToggleCallForm).size(22).style(style::toggle),
+        ]
+        .spacing(24)
+        .align_y(iced::Alignment::Center),
+    );
+    if let Some(f) = &state.call_form {
+        col = col.push(call_form_panel(f, state.call_form_note.as_ref(), &t));
+    } else if let Some(n) = &state.call_form_note {
+        col = col.push(text(n.as_str()).size(12).color(t.warning));
     }
     col = col.push(recent_recordings_list(state, &t));
 

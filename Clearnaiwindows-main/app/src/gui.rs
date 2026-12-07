@@ -135,6 +135,10 @@ struct MainState {
     recent_recordings: Vec<crate::transcript_files::RecentRecording>,
     recordings_read_at: Option<std::time::Instant>,
     recording_note: Option<String>,
+    /// Call recording tab: the CRM form of one call, open for checking and correcting (`call_form`), and the
+    /// result line of Save / Copy.
+    call_form: Option<crate::call_form::Shown>,
+    call_form_note: Option<String>,
     cpu_percent: Option<f32>,
     /// Problems to show as a banner (every tab and the collapsed bar); `logged_alerts` remembers which keys were
     /// already written to the log so each problem is logged once when it appears and once when it clears.
@@ -239,6 +243,8 @@ impl MainState {
             recent_recordings: Vec::new(),
             recordings_read_at: None,
             recording_note: None,
+            call_form: None,
+            call_form_note: None,
             cpu_percent: None,
             alerts: Vec::new(),
             logged_alerts: Vec::new(),
@@ -495,6 +501,14 @@ pub enum Message {
     /// Call recording tab: play a recording with the PC's player, or show it in its folder.
     PlayRecording(std::path::PathBuf),
     ShowRecording(std::path::PathBuf),
+    /// Call recording tab: the CRM form filled from a call's transcript (`call_form`). Open it (the recording's
+    /// path), change one field (row, text), save it as checked, copy it all, close it; and the on/off switch.
+    OpenCallForm(std::path::PathBuf),
+    CallFormEdit(usize, String),
+    SaveCallForm,
+    CopyCallForm,
+    CloseCallForm,
+    ToggleCallForm(bool),
     ToggleDarkTheme(bool),
     ToggleStartWithWindows(bool),
     ExportLogs,
@@ -929,6 +943,16 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
                     iced::Task::none()
                 }
             };
+        }
+        return iced::Task::none();
+    }
+    if matches!(message, Message::CopyCallForm) {
+        if let Screen::Main(state) = screen {
+            if let Some(f) = &state.call_form {
+                crate::log_info!("[action] copy a call form");
+                state.call_form_note = Some("Copied. Paste it into the CRM.".to_string());
+                return iced::clipboard::write(crate::call_form::copy_text(f));
+            }
         }
         return iced::Task::none();
     }
@@ -1371,6 +1395,41 @@ fn update_main(state: &mut MainState, message: Message) {
         }
         Message::ShowRecording(path) => {
             state.recording_note = crate::sysutil::show_in_folder(&path).err();
+        }
+        Message::OpenCallForm(wav) => {
+            crate::log_info!("[action] open a call form");
+            let form = crate::call_form::load_form();
+            state.call_form = crate::call_form::read_shown(&crate::call_form::form_path(&wav), &form);
+            state.call_form_note = state.call_form.is_none().then(|| "This call's form could not be read.".to_string());
+        }
+        Message::CallFormEdit(i, value) => {
+            if let Some(row) = state.call_form.as_mut().and_then(|f| f.rows.get_mut(i)) {
+                row.2 = value;
+                state.call_form_note = None;
+            }
+        }
+        Message::SaveCallForm => {
+            if let Some(f) = state.call_form.as_mut() {
+                crate::log_info!("[action] save a call form (checked by the agent)");
+                state.call_form_note = Some(match crate::call_form::save_shown(f, &crate::call_form::load_form()) {
+                    Ok(()) => {
+                        f.reviewed = true;
+                        state.recordings_read_at = None; // the list shows "checked" at the next tick
+                        "Saved as checked.".to_string()
+                    }
+                    Err(e) => format!("Could not save: {e}"),
+                });
+            }
+        }
+        Message::CopyCallForm => {} // handled in `update` (needs the clipboard task)
+        Message::CloseCallForm => {
+            state.call_form = None;
+            state.call_form_note = None;
+        }
+        Message::ToggleCallForm(on) => {
+            crate::log_info!("[action] fill call forms: {}", if on { "on" } else { "off" });
+            state.settings.call_form_on = on;
+            persist(&state.settings);
         }
         Message::ToggleDarkTheme(on) => {
             state.settings.theme_dark = on;
@@ -2094,6 +2153,7 @@ fn reset_to_defaults(state: &mut MainState) {
     // Call recording is the BPO's setup, not a sound preference: a reset must not stop recording calls, drop the
     // VICIdial login, or (via a shorter keep time) delete saved recordings at the next start.
     fresh.record_calls = keep.record_calls;
+    fresh.call_form_on = keep.call_form_on;
     fresh.record_method = keep.record_method;
     fresh.vicidial_url = keep.vicidial_url;
     fresh.vicidial_api_user = keep.vicidial_api_user;
