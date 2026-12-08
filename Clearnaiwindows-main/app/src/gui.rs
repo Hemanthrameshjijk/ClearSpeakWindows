@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod icons;
+mod phone;
 mod style;
 mod tabs;
 
@@ -115,6 +116,8 @@ struct MainState {
     show_low_cpu_suggestion: bool,
     /// Selected tab of the full window. Not persisted (always opens on Home).
     tab: Tab,
+    /// The Phone page (softphone screen).
+    phone: phone::PhoneUi,
     /// Transcript tab: the search box text and the result line of the last Export / Open folder / Copy.
     transcript_query: String,
     transcript_note: Option<String>,
@@ -237,6 +240,7 @@ impl MainState {
             consecutive_overloaded_ticks: 0,
             show_low_cpu_suggestion: false,
             tab: Tab::Home,
+            phone: phone::PhoneUi::default(),
             transcript_query: String::new(),
             transcript_note: None,
             vici_pass_input: String::new(),
@@ -348,6 +352,8 @@ enum Screen {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// Anything on the Phone page.
+    Phone(phone::PhoneMsg),
     /// A scrollable moved: the next frame is painted whole (see [`repaint`]).
     Scrolled,
     /// The window was closed: end the process at once (see `update`).
@@ -1427,7 +1433,9 @@ fn update_main(state: &mut MainState, message: Message) {
     }
     match message {
         Message::Scrolled => repaint::whole(), // handled in `update`; here only for completeness
+        Message::Phone(p) => state.phone.update(p),
         Message::Tick => {
+            state.phone.tick();
             // The Call recording tab's list: re-read every 3 s while it is shown (a small folder listing).
             if state.tab == Tab::Recording && !state.settings.compact_mode && state.recordings_read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
                 state.recordings_read_at = Some(std::time::Instant::now());

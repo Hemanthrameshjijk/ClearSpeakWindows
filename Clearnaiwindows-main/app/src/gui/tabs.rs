@@ -516,6 +516,7 @@ pub fn view_full(state: &MainState) -> Element<'_, Message> {
 fn tab_body(state: &MainState, wide: bool, win_w: f32) -> Element<'_, Message> {
     match state.tab {
         Tab::Home => home_tab(state, wide, win_w),
+        Tab::Phone => super::phone::phone_tab(state, wide),
         Tab::Microphone => microphone_tab(state, wide),
         Tab::CallAudio => call_audio_tab(state),
         Tab::Transcript => transcript_tab(state),
@@ -530,6 +531,7 @@ fn tab_body(state: &MainState, wide: bool, win_w: f32) -> Element<'_, Message> {
 /// (eyebrow, headline, intro) of each page - the same words as the product page.
 fn page_text(tab: Tab) -> (&'static str, &'static str, &'static str) {
     match tab {
+        Tab::Phone => ("PHONE", "Call from ClearSpeak.", "Dial, answer, hold, transfer and record, with your cleaned voice going straight into the call."),
         Tab::Home => ("AUDIO CONTROL CENTER", "Good audio starts here.", "Tune your voice and call experience before you join the conversation."),
         Tab::Microphone => ("MICROPHONE", "Shape what others hear.", "Clean up your voice before it reaches your meeting or call."),
         Tab::CallAudio => ("CALL AUDIO", "Make the caller easier to hear.", "Control incoming audio cleanup separately from your microphone."),
@@ -546,6 +548,7 @@ fn page_text(tab: Tab) -> (&'static str, &'static str, &'static str) {
 fn nav_hint(tab: Tab) -> &'static str {
     match tab {
         Tab::Home => "Audio overview",
+        Tab::Phone => "Softphone",
         Tab::Microphone => "Voice processing",
         Tab::CallAudio => "Incoming sound",
         Tab::Transcript => "Live captions",
@@ -561,6 +564,7 @@ fn nav_icon(tab: Tab) -> &'static [u8] {
     use super::icons;
     match tab {
         Tab::Home => icons::HOME,
+        Tab::Phone => icons::PHONE,
         Tab::Microphone => icons::MIC,
         Tab::CallAudio => icons::PHONE,
         Tab::Transcript => icons::DOC,
@@ -578,6 +582,11 @@ fn page_action(state: &MainState) -> Element<'_, Message> {
     let t = style::tokens_for(dark);
     match state.tab {
         Tab::Home => status_dot_label("System ready", t.success, t.muted_strong),
+        Tab::Phone => match state.phone.account.reg {
+            super::phone::Registration::SignedIn => status_dot_label("Signed in", t.success, t.muted_strong),
+            super::phone::Registration::SigningIn(_) => status_dot_label("Signing in\u{2026}", t.warning, t.muted_strong),
+            super::phone::Registration::SignedOut => status_dot_label("Not signed in", t.line_strong, t.muted_strong),
+        },
         Tab::Microphone => {
             let (label, kind) = match current_chip(state) {
                 StatusChip::Muted => ("Microphone muted", ChipKind::Bad),

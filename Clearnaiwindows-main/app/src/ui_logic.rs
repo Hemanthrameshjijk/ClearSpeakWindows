@@ -122,6 +122,8 @@ pub fn voice_auto_detected(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Home,
+    /// The built-in softphone (screen only for now).
+    Phone,
     Microphone,
     CallAudio,
     Transcript,
@@ -135,11 +137,12 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [Tab::Home, Tab::Microphone, Tab::CallAudio, Tab::Transcript, Tab::Recording, Tab::CallForm, Tab::Devices, Tab::Advanced];
+    pub const ALL: [Tab; 9] = [Tab::Home, Tab::Phone, Tab::Microphone, Tab::CallAudio, Tab::Transcript, Tab::Recording, Tab::CallForm, Tab::Devices, Tab::Advanced];
 
     pub const fn label(self) -> &'static str {
         match self {
             Tab::Home => "Home",
+            Tab::Phone => "Phone",
             Tab::Microphone => "Microphone",
             Tab::CallAudio => "Call audio",
             Tab::Transcript => "Transcript",
