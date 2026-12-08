@@ -76,8 +76,10 @@ impl MicCapture {
         Self::spawn(Target::Id(device_id.to_string()), true, producer, counters)
     }
 
-    /// Like [`start_on_device_id`](Self::start_on_device_id) but never falls back to the default microphone: for a
-    /// capture that is not the user's voice (the call-audio source), the real mic would play your own voice back.
+    /// Like [`start_on_device_id`](Self::start_on_device_id) but never falls back to the default microphone: the
+    /// agent's chosen headset (ClearSpeak waits for it and shows "not connected"; another mic must never be used
+    /// without the agent choosing it) and the call-audio source (the real mic would play your own voice back).
+    /// The same headset back on another USB port or re-paired (a new id, the same name) is still picked up.
     pub fn start_on_device_id_no_fallback(device_id: &str, producer: Producer<f32>, counters: Arc<FrameCounters>) -> Result<Self> {
         Self::spawn(Target::Id(device_id.to_string()), false, producer, counters)
     }
@@ -179,8 +181,13 @@ fn capture_loop(
 
     // A saved mic that is unplugged is replaced by the Windows default (better than silence) and taken back as soon
     // as it returns; one that came back under a new id is found by name.
-    let choice: Choice = follow::resolve(&Direction::Capture, target, allow_fallback)
-        .context("the capture device is not connected")?;
+    let choice: Choice = match follow::resolve(&Direction::Capture, target, allow_fallback) {
+        Some(c) => c,
+        None => {
+            counters.capture_waiting.store(true, Ordering::Relaxed);
+            bail!("the capture device is not connected");
+        }
+    };
     let device_id = choice.id.as_str();
     let device = open_capture_device_by_id(device_id)
         .with_context(|| format!("re-opening capture device '{device_id}' on capture thread"))?;
@@ -235,6 +242,7 @@ fn capture_loop(
     audio_client
         .start_stream()
         .context("starting capture stream")?;
+    counters.capture_waiting.store(false, Ordering::Relaxed);
 
     // Mono f32: 4 bytes a frame. Grown if a device ever hands over a bigger packet.
     let mut scratch: Vec<u8> = vec![0; 48_000 * 4 / 2];

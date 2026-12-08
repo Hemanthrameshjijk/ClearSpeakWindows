@@ -234,6 +234,14 @@ fn run(client: &super::client::Client, c: &Command) -> Result<String, String> {
             Ok(String::new())
         }
         "listen.start" => super::listen::start(&arg("session")).map(|_| String::new()),
+        "fill_form" => {
+            let start_ms = c.args.get("start_ms").and_then(Value::as_u64).unwrap_or(0);
+            let extra = c.args.get("fields").and_then(crate::call_form::parse_fields).unwrap_or_default();
+            crate::log_info!("[server] the admin asked for a call form ({} extra questions)", extra.len());
+            // The admin may have just changed the questions: take the newest policy first.
+            let _ = super::policy::fetch(client);
+            crate::call_form::fill_for_server(&arg("call_id"), start_ms, &extra)
+        }
         "listen.stop" => {
             super::listen::stop(&arg("session"));
             Ok(String::new())

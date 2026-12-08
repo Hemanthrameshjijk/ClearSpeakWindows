@@ -156,6 +156,9 @@ pub struct FrameCounters {
     pub capture_gaps: AtomicU64,
     /// Packets the capture device marked silent, since it opened.
     pub capture_silent_packets: AtomicU64,
+    /// Set by the capture thread: the chosen microphone is not connected and the thread is waiting for it to come
+    /// back (it never opens another one in its place). The window shows "not connected" while this is on.
+    pub capture_waiting: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]

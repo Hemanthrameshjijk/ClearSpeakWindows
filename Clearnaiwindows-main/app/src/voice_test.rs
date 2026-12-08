@@ -411,7 +411,7 @@ fn record(settings: &crate::settings::Settings, p: &mut Progress) -> Result<(Vec
     let (producer, mut consumer) = dsp_core::make_ring_buffer(2.0);
     let counters = std::sync::Arc::new(dsp_core::FrameCounters::default());
     let capture = match settings.physical_mic_device_id.as_deref() {
-        Some(id) => audio_io::capture::MicCapture::start_on_device_id(id, producer, counters.clone()),
+        Some(id) => audio_io::capture::MicCapture::start_on_device_id_no_fallback(id, producer, counters.clone()),
         None => audio_io::capture::MicCapture::start_default(producer, counters.clone()),
     }
     .map_err(|e| format!("Could not open the microphone ({e:#})."))?;

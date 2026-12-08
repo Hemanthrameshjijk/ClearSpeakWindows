@@ -1,6 +1,7 @@
 //! Cuts a continuous 16 kHz stream into utterances with a simple adaptive-energy speech detector.
 //!
-//! A segment starts after 60 ms of speech (with 300 ms of look-back kept), ends after 700 ms of silence or at 10 s,
+//! A segment starts after 60 ms of speech (with 300 ms of look-back kept), ends after 700 ms of silence (1.2 s while
+//! it holds less than 2 s of speech, see [`SHORT_END_SILENCE_FRAMES`]) or at 10 s,
 //! and while it is open (up to 6 s) a *partial* snapshot is offered every 1.5 s so the GUI can show text as you speak.
 //! Each partial re-reads the whole open segment, so during long speech without pauses the cost grew with every
 //! snapshot and took CPU from accent conversion (heard as skips); partials stop at 6 s and segments end at 10 s.
@@ -9,6 +10,12 @@ const FRAME: usize = 320; // 20 ms
 const PREROLL_FRAMES: usize = 15; // 300 ms
 const START_FRAMES: usize = 3; // 60 ms above threshold
 const END_SILENCE_FRAMES: usize = 35; // 700 ms
+/// A segment with less than [`SHORT_PIECE_FRAMES`] of sound (look-back included) waits this long (1.2 s) for more.
+/// People reading out a number, a card or an address pause longer than 700 ms between the groups ("seven five five
+/// five ... one three two"), and every group became its own line; longer speech keeps the 700 ms, so ordinary
+/// sentences are not held back.
+const SHORT_END_SILENCE_FRAMES: usize = 60;
+const SHORT_PIECE_FRAMES: usize = 100; // 2 s
 const KEEP_TAIL_FRAMES: usize = 10; // 200 ms of the trailing silence stays in the segment
 const MIN_SPEECH_FRAMES: usize = 20; // shorter than 400 ms of speech: ignored (clicks, coughs)
 const MAX_SEGMENT: usize = 10 * 16_000;
@@ -47,6 +54,11 @@ pub struct Segmenter {
     /// Samples taken in as whole frames so far, and where (in those samples) the last `Final` ended.
     fed: usize,
     last_end: usize,
+    /// The open segment is the rest of a segment cut at [`MAX_SEGMENT`] (it goes on from where that one ended).
+    open_continues: bool,
+    /// The last [`Event::Final`] was cut at [`MAX_SEGMENT`] (its rest is still open), and it was itself such a rest.
+    last_cut: bool,
+    last_continues: bool,
 }
 
 impl Default for Segmenter {
@@ -70,6 +82,9 @@ impl Segmenter {
             last_partial_len: 0,
             fed: 0,
             last_end: 0,
+            open_continues: false,
+            last_cut: false,
+            last_continues: false,
         }
     }
 
@@ -87,6 +102,17 @@ impl Segmenter {
     /// how far back the last finished segment ended.
     pub fn fed(&self) -> usize {
         self.fed
+    }
+
+    /// The last [`Event::Final`] is the rest of a segment that was cut because it reached 10 s: the same speech went
+    /// on, so the line it makes belongs with the one before (the transcript joins them).
+    pub fn last_final_continues(&self) -> bool {
+        self.last_continues
+    }
+
+    /// The last [`Event::Final`] was cut at 10 s, so its rest is still open and follows as a continuation.
+    pub fn last_final_was_cut(&self) -> bool {
+        self.last_cut
     }
 
     pub fn in_speech(&self) -> bool {
@@ -111,6 +137,8 @@ impl Segmenter {
         let keep = self.buf.len().saturating_sub(drop_tail);
         self.buf.truncate(keep);
         self.last_end = self.fed - drop_tail;
+        self.last_cut = false;
+        self.last_continues = std::mem::take(&mut self.open_continues);
         if self.speech_frames >= MIN_SPEECH_FRAMES {
             events.push(Event::Final(std::mem::take(&mut self.buf)));
         }
@@ -138,6 +166,8 @@ impl Segmenter {
         let rest = self.buf.split_off(cut * FRAME);
         let rest_levels = self.levels.split_off(cut);
         self.last_end = self.fed - rest.len();
+        self.last_cut = true;
+        self.last_continues = std::mem::replace(&mut self.open_continues, true);
         events.push(Event::Final(std::mem::replace(&mut self.buf, rest)));
         self.levels = rest_levels;
         // The remainder is still speech in progress.
@@ -189,7 +219,10 @@ impl Segmenter {
         } else {
             self.silence += 1;
         }
-        if self.silence >= END_SILENCE_FRAMES {
+        // Short so far (counting the sound, not the silence at its end): wait longer for the rest.
+        let sounding = self.levels.len() - self.silence;
+        let end_after = if sounding < SHORT_PIECE_FRAMES { SHORT_END_SILENCE_FRAMES } else { END_SILENCE_FRAMES };
+        if self.silence >= end_after {
             self.finish(events);
         } else if self.buf.len() >= MAX_SEGMENT {
             self.cut_long(events);
@@ -251,6 +284,44 @@ mod tests {
         assert!(total as f32 / 16_000.0 > 12.0, "no audio lost at the cut: {finals:?}");
     }
 
+    #[test]
+    fn the_rest_of_a_ten_second_cut_is_marked_as_a_continuation() {
+        let mut s = Segmenter::new();
+        let mut flags = Vec::new();
+        for chunk in tone(12.0, 0.2).chunks(FRAME).chain(vec![0.0f32; 32_000].chunks(FRAME)) {
+            for e in s.push(chunk) {
+                if matches!(e, Event::Final(_)) {
+                    flags.push((s.last_final_was_cut(), s.last_final_continues()));
+                }
+            }
+        }
+        assert_eq!(flags, [(true, false), (false, true)], "cut piece, then its rest");
+        // A new sentence after a pause is not a continuation.
+        for chunk in tone(1.0, 0.2).chunks(FRAME).chain(vec![0.0f32; 32_000].chunks(FRAME)) {
+            if s.push(chunk).iter().any(|e| matches!(e, Event::Final(_))) {
+                assert!(!s.last_final_continues() && !s.last_final_was_cut());
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_piece_waits_longer_for_the_rest() {
+        // "seven five five five" (1 s), a 1 s pause, "one three two" (1 s): one segment, not two.
+        let mut s = Segmenter::new();
+        let mut ev = s.push(&tone(1.0, 0.2));
+        ev.extend(s.push(&vec![0.0; 16_000]));
+        ev.extend(s.push(&tone(1.0, 0.2)));
+        ev.extend(s.push(&vec![0.0; 32_000]));
+        assert_eq!(ev.iter().filter(|e| matches!(e, Event::Final(_))).count(), 1);
+        // Longer speech keeps the 700 ms: 3 s, a 1 s pause, 1 s are two segments.
+        let mut s = Segmenter::new();
+        let mut ev = s.push(&tone(3.0, 0.2));
+        ev.extend(s.push(&vec![0.0; 16_000]));
+        ev.extend(s.push(&tone(1.0, 0.2)));
+        ev.extend(s.push(&vec![0.0; 32_000]));
+        assert_eq!(ev.iter().filter(|e| matches!(e, Event::Final(_))).count(), 2);
+    }
+
     fn tone(secs: f32, amp: f32) -> Vec<f32> {
         (0..(secs * 16_000.0) as usize).map(|i| amp * (i as f32 * 0.3).sin()).collect()
     }
@@ -264,8 +335,8 @@ mod tests {
         ev.extend(s.push(&vec![0.0; 16_000])); // 1 s gap
         ev.extend(s.push(&tone(0.1, 0.2))); // click: too short
         ev.extend(s.push(&vec![0.0; 16_000]));
-        ev.extend(s.push(&tone(1.0, 0.2))); // utterance 2
-        ev.extend(s.push(&vec![0.0; 16_000]));
+        ev.extend(s.push(&tone(1.0, 0.2))); // utterance 2 (short: it waits 1.2 s for more)
+        ev.extend(s.push(&vec![0.0; 24_000]));
         let finals: Vec<usize> = ev.iter().filter_map(|e| if let Event::Final(a) = e { Some(a.len()) } else { None }).collect();
         assert_eq!(finals.len(), 2, "events: {} finals {:?}", ev.len(), finals);
         // 2 s of speech + 300 ms look-back + 200 ms tail

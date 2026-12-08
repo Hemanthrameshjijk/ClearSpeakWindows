@@ -11,12 +11,17 @@
 //! from, not by guessing voices (that is exact; telling voices apart on one mixed recording gets ~93% at best).
 //! An echo guard drops an Agent sentence that is only the caller leaking into the mic.
 //!
+//! Pieces of one sentence said with pauses in it (a phone number, a card, an address) are joined back into one line
+//! before they are published ([`crate::joiner`]): a finished line is held for up to 1.5 s, and the live preview shows
+//! it meanwhile.
+//!
 //! When the PC is busy ([`TranscriptStage::set_busy`], from the low-end PC mode) no audio is dropped: the worker keeps
 //! cutting sentences (cheap) into a backlog and only stops running the speech model; once the PC has room again it
 //! works through the backlog, each line keeping the time it was said. Before, the engine stopped feeding the
 //! transcript instead, and everything said meanwhile was lost (29.9% word errors on a test with a third of the audio
 //! skipped, against 3.5% live).
 
+use crate::joiner::{Joiner, Line, Piece, JOIN_GAP_S, MAX_JOINED_S};
 use crate::model::{find_models_dir, AsrModel};
 use crate::segmenter::{Event, Segmenter};
 use dsp_core::{Consumer, Producer, RingBuffer, Stage, FRAME_SAMPLES};
@@ -197,8 +202,13 @@ struct Shared {
     echo_dropped: AtomicU32,
     /// Load the speech model even while switched off, so the first words of a call are not lost to loading.
     preload: AtomicBool,
-    /// Finished sentences waiting to be transcribed (lets the app switch off only after the last one is written).
+    /// Finished sentences waiting to be transcribed, and lines held back to be joined with what follows (lets the app
+    /// switch off only after the last one is written).
     pending: AtomicU32,
+    /// Counts call starts and ends and hold starts and ends: the worker then publishes the lines it holds back (see
+    /// [`crate::joiner`]), and nothing said before `boundary_ms` (ms since start) joins anything said after it.
+    flush_gen: AtomicU32,
+    boundary_ms: AtomicU32,
     started: Instant,
     data: Mutex<Data>,
 }
@@ -371,6 +381,15 @@ impl TranscriptHandle {
         let prev_end = d.prev_call.as_ref().and_then(|p| p.end).unwrap_or(0);
         let start = now.saturating_sub(pre_roll_secs).max(prev_end).min(now);
         d.call = Some(CallFile { stem, start, end: None, holds: Vec::new() });
+        drop(d);
+        self.mark_boundary();
+    }
+
+    /// A call began or ended, or a hold began or ended: the worker publishes the lines it holds back to be joined, so
+    /// the last sentence lands in the right call file (and is not lost), and joins nothing across this moment.
+    fn mark_boundary(&self) {
+        self.0.boundary_ms.store(self.0.started.elapsed().as_millis() as u32, Relaxed);
+        self.0.flush_gen.fetch_add(1, Relaxed);
     }
 
     /// The call ended: lines said after now (plus a short tail) are no longer saved to it.
@@ -382,6 +401,7 @@ impl TranscriptHandle {
                 h.1 = Some(now);
             }
         }
+        self.mark_boundary();
     }
 
     /// The call is on hold: nothing said from now on is saved to it, and the hold is left out of its times.
@@ -392,6 +412,7 @@ impl TranscriptHandle {
                 c.holds.push((now, None));
             }
         }
+        self.mark_boundary();
     }
 
     pub fn resume_call(&self) {
@@ -401,6 +422,7 @@ impl TranscriptHandle {
                 h.1 = Some(now);
             }
         }
+        self.mark_boundary();
     }
 }
 
@@ -422,6 +444,8 @@ fn new_shared(enabled: bool) -> Shared {
         echo_dropped: AtomicU32::new(0),
         preload: AtomicBool::new(false),
         pending: AtomicU32::new(0),
+        flush_gen: AtomicU32::new(0),
+        boundary_ms: AtomicU32::new(0),
         started: Instant::now(),
         data: Mutex::new(Data::default()),
     }
@@ -551,7 +575,15 @@ fn json_escape(text: &str) -> String {
 
 /// `at`: seconds since start when the sentence ended (a line from the backlog keeps its own time). Saved lines go to
 /// one file per call: a new file after [`CALL_GAP_S`] of quiet, or after the transcript was switched off and on.
+#[cfg(test)] // the worker publishes through the joiner (`publish_lines`)
 fn publish_line(sh: &Shared, at: u32, side: Side, text: String, save_dir: &Option<PathBuf>) {
+    publish_line_to(sh, at, side, text, save_dir, true)
+}
+
+/// [`publish_line`]; `show` = false saves the line to its call file only, without adding it to the window (a line
+/// held back to be joined when the agent pressed Clear: it was said before the Clear, but must not be lost). Such a
+/// line only goes into a file that still exists: "Delete all" also clears, and must not bring a deleted call back.
+fn publish_line_to(sh: &Shared, at: u32, side: Side, text: String, save_dir: &Option<PathBuf>, show: bool) {
     // Decide the file under the lock, write it after: a slow disk must not stall the window's status calls.
     let (path, file_at) = {
         let mut d = sh.data.lock().unwrap();
@@ -566,6 +598,8 @@ fn publish_line(sh: &Shared, at: u32, side: Side, text: String, save_dir: &Optio
                 .and(target)
                 .filter(|c| !c.on_hold_at(at) && stem_with(&c.stem, "txt").exists())
                 .map(|c| (stem_with(&c.stem, "txt"), c.file_time(at)))
+        } else if !show && !d.save_path.as_ref().is_some_and(|p| p.exists()) {
+            None
         } else {
             save_dir.as_ref().map(|dir| {
             // A new call after a long quiet gap; also when the file was deleted meanwhile ("Delete all"), so the rest
@@ -589,13 +623,15 @@ fn publish_line(sh: &Shared, at: u32, side: Side, text: String, save_dir: &Optio
             (path, at)
             })
         };
-        d.lines.push(TranscriptLine { at_secs: at, side, text: text.clone() });
-        d.total += 1;
-        if d.lines.len() > MAX_LINES {
-            d.lines.remove(0);
+        if show {
+            d.lines.push(TranscriptLine { at_secs: at, side, text: text.clone() });
+            d.total += 1;
+            if d.lines.len() > MAX_LINES {
+                d.lines.remove(0);
+            }
+            d.partial.clear();
+            sh.version.fetch_add(1, Relaxed);
         }
-        d.partial.clear();
-        sh.version.fetch_add(1, Relaxed);
         path.unzip()
     };
     if let (Some(path), Some(dir), Some(at)) = (path, save_dir, file_at) {
@@ -608,6 +644,50 @@ fn publish_line(sh: &Shared, at: u32, side: Side, text: String, save_dir: &Optio
         if let Ok(mut j) = std::fs::OpenOptions::new().create(true).append(true).open(path.with_extension("jsonl")) {
             let _ = writeln!(j, "{}", json_line(at, side, &text));
         }
+    }
+}
+
+/// Publishes the lines the joiner let go, in order (`show`: see [`publish_line_to`]).
+fn publish_lines(sh: &Shared, lines: Vec<Line>, save_dir: &Option<PathBuf>, show: bool) {
+    for l in lines {
+        publish_line_to(sh, l.at, l.side, l.text, save_dir, show);
+    }
+}
+
+/// The grey live preview: the lines held back to be joined, then the words of the sentence being said now (put on the
+/// held line when it is the same side's). Without the held lines the window would look frozen for the 1.5 s a line
+/// waits for its continuation.
+fn preview_text<'a>(held: impl Iterator<Item = (Side, &'a str)>, live: Option<(Side, &str)>) -> String {
+    let mut parts: Vec<(Side, String)> = held.map(|(s, t)| (s, t.to_string())).collect();
+    if let Some((side, text)) = live.filter(|l| !l.1.is_empty()) {
+        match parts.last_mut() {
+            Some(last) if last.0 == side => {
+                last.1.push(' ');
+                last.1.push_str(text);
+            }
+            _ => parts.push((side, text.to_string())),
+        }
+    }
+    // The window shows the preview after "... ": one such line per side's turn.
+    parts.iter().map(|(s, t)| format!("{}: {t}", s.label())).collect::<Vec<_>>().join("\n... ")
+}
+
+fn show_preview(sh: &Shared, joiner: &Joiner, live: &Option<(Side, String)>) {
+    let text = preview_text(joiner.preview(), live.as_ref().map(|(s, t)| (*s, t.as_str())));
+    let mut d = sh.data.lock().unwrap();
+    if d.partial != text {
+        d.partial = text;
+        sh.version.fetch_add(1, Relaxed);
+    }
+}
+
+/// The agent pressed Clear: the lines held back to be joined were said before it, so they go to the call file but not
+/// back into the emptied window.
+fn after_clear(sh: &Shared, joiner: &mut Joiner, seen: &mut u32, save_dir: &Option<PathBuf>) {
+    let gen = sh.clear_gen.load(Relaxed);
+    if gen != *seen {
+        *seen = gen;
+        publish_lines(sh, joiner.flush_all(), save_dir, false);
     }
 }
 
@@ -634,6 +714,8 @@ struct Sentence {
     end: f32,
     level_db: f32,
     audio: Vec<f32>,
+    /// The rest of a sentence cut at 10 s (joined with the piece before it).
+    continues: bool,
 }
 
 /// The same voice on both streams: the other end hears the agent (a phone on loudspeaker, a second device in the same
@@ -796,6 +878,64 @@ fn words_repeat(agent_text: &str, caller_texts: &[&str]) -> bool {
     hits as f32 >= ECHO_WORDS_MATCH * words.len() as f32
 }
 
+/// The copy and echo checks on one transcribed piece (before it is joined with anything): `false` = drop it (the same
+/// voice on both streams, or the caller leaking into the mic). Remembers the piece for the checks on later ones.
+#[allow(clippy::too_many_arguments)]
+fn keep_piece(
+    sh: &Shared,
+    side: Side,
+    (id, start, end, level): (u64, f32, f32, f32),
+    env: Vec<f32>,
+    text: &str,
+    heard: &mut std::collections::VecDeque<Heard>,
+    callers: &mut std::collections::VecDeque<CallerSpan>,
+) -> bool {
+    // The same voice on both streams: keep the original only.
+    let copy = is_copy(side, start, &env, text, heard);
+    if !text.is_empty() {
+        heard.push_back(Heard { side, start, env, text: text.to_string() });
+    }
+    if copy {
+        sh.echo_dropped.fetch_add(1, Relaxed);
+        return false;
+    }
+    match side {
+        Side::Caller => {
+            if let Some(c) = callers.iter_mut().find(|c| c.id == id) {
+                c.text = Some(text.to_string());
+            }
+        }
+        Side::Agent => {
+            let suspects = echo_suspects((start, end, level), callers.iter());
+            let heard: Vec<&str> = suspects.iter().filter_map(|c| c.text.as_deref()).collect();
+            if !suspects.is_empty() && words_repeat(text, &heard) {
+                sh.echo_dropped.fetch_add(1, Relaxed);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// One transcribed piece: the copy and echo checks run on the piece alone, and only a kept piece reaches the joiner (an
+/// echo is dropped, never joined to a line). `transcribe` reads a joined line again. Returns the lines final now.
+#[allow(clippy::too_many_arguments)]
+fn take_piece(
+    sh: &Shared,
+    joiner: &mut Joiner,
+    piece: Piece,
+    (id, level): (u64, f32),
+    env: Vec<f32>,
+    heard: &mut std::collections::VecDeque<Heard>,
+    callers: &mut std::collections::VecDeque<CallerSpan>,
+    transcribe: &mut dyn FnMut(&[f32]) -> Option<String>,
+) -> Vec<Line> {
+    if !keep_piece(sh, piece.side, (id, piece.start, piece.end, level), env, &piece.text, heard, callers) {
+        return Vec::new();
+    }
+    joiner.add(piece, transcribe)
+}
+
 /// Where the next sentence to transcribe is in `backlog`: normally the oldest. An Agent sentence that may be a leak
 /// first needs the caller's words: then the caller sentence it overlaps goes first. `None` = wait (the Agent sentence
 /// overlaps a caller sentence that is still being said).
@@ -861,11 +1001,16 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
     let mut backlog_samples = 0usize;
     let mut callers: std::collections::VecDeque<CallerSpan> = std::collections::VecDeque::new();
     let mut heard: std::collections::VecDeque<Heard> = std::collections::VecDeque::new();
-    // When the caller's current sentence began (seconds), while they are speaking.
-    let mut caller_speaking_since: Option<f32> = None;
+    // When each side's current sentence began (seconds), while they are speaking: [agent, caller].
+    let mut speaking_since: [Option<f32>; 2] = [None, None];
     // When the call audio last delivered a frame: a source that stops mid-sentence must not look like endless talk.
     let mut caller_last_frame = 0.0f32;
     let mut partial: Option<(Side, Vec<f32>)> = None; // the newest in-progress sentence
+    // Finished lines held back to be joined with their continuation, and the live preview's words.
+    let mut joiner = Joiner::new();
+    let mut live: Option<(Side, String)> = None;
+    let mut seen_clear = sh.clear_gen.load(Relaxed);
+    let mut seen_flush = sh.flush_gen.load(Relaxed);
 
     let drain = |cons: &mut [Consumer<f32>; 2]| {
         for c in cons.iter_mut() {
@@ -877,12 +1022,15 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
         if !sh.enabled.load(Relaxed) {
             if was_enabled {
                 was_enabled = false;
+                // Switched off: what is held back is final (said before the switch), not lost.
+                publish_lines(&sh, joiner.flush_all(), &cfg.save_dir, true);
+                live = None;
                 seg.iter_mut().for_each(Segmenter::reset);
                 backlog.clear();
                 backlog_samples = 0;
                 callers.clear();
                 heard.clear();
-                caller_speaking_since = None;
+                speaking_since = [None, None];
                 partial = None;
                 {
                     let mut d = sh.data.lock().unwrap();
@@ -922,14 +1070,24 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
             seg.iter_mut().for_each(Segmenter::reset);
             down = [CausalDownsampler3x::new(RESAMPLER_TAPS), CausalDownsampler3x::new(RESAMPLER_TAPS)];
         }
+        after_clear(&sh, &mut joiner, &mut seen_clear, &cfg.save_dir);
         if sh.clear_requested.swap(false, Relaxed) {
             seg.iter_mut().for_each(Segmenter::reset);
             backlog.clear();
             backlog_samples = 0;
             callers.clear();
             heard.clear();
-            caller_speaking_since = None;
+            speaking_since = [None, None];
             partial = None;
+            live = None;
+        }
+        // A call or a hold began or ended: the held lines go out now, to the call they were said in.
+        let flush = sh.flush_gen.load(Relaxed);
+        if flush != seen_flush {
+            seen_flush = flush;
+            let at = sh.boundary_ms.load(Relaxed) as f32 / 1000.0;
+            publish_lines(&sh, joiner.boundary(at), &cfg.save_dir, true);
+            show_preview(&sh, &joiner, &live);
         }
         sh.state.store(if seg.iter().any(Segmenter::in_speech) { S_TRANSCRIBING } else { S_LISTENING }, Relaxed);
 
@@ -953,7 +1111,8 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
                             let end = t_frame_end - (seg[k].fed() - seg[k].last_final_end()) as f32 / 16_000.0;
                             final_end = Some(end);
                             next_id += 1;
-                            fresh.push(Sentence { id: next_id, side: SIDES[k], start: end - a.len() as f32 / 16_000.0, end, level_db: level_db(&a), audio: a });
+                            let continues = seg[k].last_final_continues();
+                            fresh.push(Sentence { id: next_id, side: SIDES[k], start: end - a.len() as f32 / 16_000.0, end, level_db: level_db(&a), audio: a, continues });
                         }
                         // A newer partial of the same sentence makes an older one pointless.
                         Event::Partial(a) => partial = Some((SIDES[k], a)),
@@ -961,14 +1120,14 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
                 }
                 if k == 1 {
                     caller_last_frame = t_frame_end;
-                    caller_speaking_since = match (was_speaking, seg[1].in_speech(), final_end) {
-                        (_, false, _) => None,
-                        // A long sentence was cut (10 s) and goes on: the open rest starts where the cut piece ended.
-                        (_, true, Some(end)) => Some(end),
-                        (false, true, None) => Some(t_frame_end - 0.3), // the cutter keeps 300 ms before speech
-                        (true, true, None) => caller_speaking_since,
-                    };
                 }
+                speaking_since[k] = match (was_speaking, seg[k].in_speech(), final_end) {
+                    (_, false, _) => None,
+                    // A long sentence was cut (10 s) and goes on: the open rest starts where the cut piece ended.
+                    (_, true, Some(end)) => Some(end),
+                    (false, true, None) => Some(t_frame_end - 0.3), // the cutter keeps 300 ms before speech
+                    (true, true, None) => speaking_since[k],
+                };
             }
         }
         for s in fresh {
@@ -980,11 +1139,18 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
             let at = backlog.iter().rposition(|b| b.end <= s.end).map_or(0, |i| i + 1);
             backlog.insert(at, s);
         }
+        let mut dropped = false;
         while backlog_samples as f32 > MAX_BACKLOG_S * 16_000.0 && backlog.len() > 1 {
             if let Some(old) = backlog.pop_front() {
                 backlog_samples -= old.audio.len();
             }
+            dropped = true;
             sh.data.lock().unwrap().message = "the PC was busy for a long time; some older speech was not transcribed".into();
+        }
+        if dropped {
+            // Speech is missing from here on: nothing held may be joined across the hole.
+            publish_lines(&sh, joiner.flush_all(), &cfg.save_dir, true);
+            show_preview(&sh, &joiner, &live);
         }
         // Forget caller sentences no waiting Agent sentence can overlap any more.
         let now = sh.started.elapsed().as_secs_f32();
@@ -996,7 +1162,19 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
             heard.pop_front();
         }
 
-        sh.pending.store(backlog.len() as u32, Relaxed);
+        // No call audio for a second (the source stopped or was switched): the caller is not "still talking".
+        let speaking = [speaking_since[0], speaking_since[1].filter(|_| now - caller_last_frame < 1.0)];
+        // Held lines whose continuation can no longer come are final. One can still come while a piece of the same
+        // side that began within the pause waits to be transcribed, or is being said.
+        let done = joiner.tick(now, |side, start, end| {
+            backlog.iter().any(|s| s.side == side && s.start - end <= JOIN_GAP_S && s.end - start <= MAX_JOINED_S)
+                || speaking[side.to_u8() as usize].is_some_and(|t| t - end <= JOIN_GAP_S && now - start <= MAX_JOINED_S)
+        });
+        if !done.is_empty() {
+            publish_lines(&sh, done, &cfg.save_dir, true);
+            show_preview(&sh, &joiner, &live);
+        }
+        sh.pending.store((backlog.len() + joiner.len()) as u32, Relaxed);
 
         // 2. Transcribe: oldest finished sentence first; the in-progress text only when nothing is waiting.
         if sh.busy.load(Relaxed) {
@@ -1004,9 +1182,7 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
-        // No call audio for a second (the source stopped or was switched): the caller is not "still talking".
-        let speaking = caller_speaking_since.filter(|_| now - caller_last_frame < 1.0);
-        let job = match next_job(&backlog, &callers, speaking, now) {
+        let job = match next_job(&backlog, &callers, speaking[1], now) {
             Some(i) => backlog.remove(i).map(|s| {
                 backlog_samples -= s.audio.len();
                 s
@@ -1017,13 +1193,13 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
             }
             None => None,
         };
-        let (side, at, audio, sentence) = match job {
+        let (side, audio, sentence) = match job {
             Some(s) => {
-                let meta = Some((s.id, s.start, s.end, s.level_db, envelope(&s.audio)));
-                (s.side, Some(s.end.max(0.0) as u32), s.audio, meta)
+                let meta = Some((s.id, s.start, s.end, s.level_db, envelope(&s.audio), s.continues));
+                (s.side, s.audio, meta)
             }
             None => match partial.take() {
-                Some((side, a)) => (side, None, a, None),
+                Some((side, a)) => (side, a, None),
                 None => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
@@ -1039,52 +1215,29 @@ fn worker(sh: Arc<Shared>, mut cons: [Consumer<f32>; 2], cfg: TranscriptConfig) 
             Ok(text) => {
                 let rtf = t0.elapsed().as_secs_f32() / (audio.len() as f32 / 16_000.0);
                 sh.rtf_milli.store((rtf * 1000.0) as u32, Relaxed);
-                if let Some((id, start, end, level, env)) = sentence {
-                    // The same voice on both streams: keep the original only.
-                    let copy = is_copy(side, start, &env, &text, &heard);
-                    if !text.is_empty() {
-                        heard.push_back(Heard { side, start, env, text: text.clone() });
+                match sentence {
+                    Some((id, start, end, level, env, continues)) => {
+                        live = None;
+                        // A Clear while this was being transcribed (in a call, where the piece itself is kept): the
+                        // lines held from before it go to the file only.
+                        after_clear(&sh, &mut joiner, &mut seen_clear, &cfg.save_dir);
+                        let piece = Piece { side, start, end, audio, text, continues };
+                        // A joined line is read again as a whole, so its words and digit groups come out right.
+                        let mut reread = |a: &[f32]| m.transcribe(a).ok();
+                        let done = take_piece(&sh, &mut joiner, piece, (id, level), env, &mut heard, &mut callers, &mut reread);
+                        publish_lines(&sh, done, &cfg.save_dir, true);
+                        sh.pending.store((backlog.len() + joiner.len()) as u32, Relaxed);
                     }
-                    if copy {
-                        sh.echo_dropped.fetch_add(1, Relaxed);
-                        sh.data.lock().unwrap().partial.clear();
-                        sh.version.fetch_add(1, Relaxed);
-                        continue;
-                    }
-                    match side {
-                        Side::Caller => {
-                            if let Some(c) = callers.iter_mut().find(|c| c.id == id) {
-                                c.text = Some(text.clone());
-                            }
-                        }
-                        Side::Agent => {
-                            let suspects = echo_suspects((start, end, level), callers.iter());
-                            let heard: Vec<&str> = suspects.iter().filter_map(|c| c.text.as_deref()).collect();
-                            if !suspects.is_empty() && words_repeat(&text, &heard) {
-                                sh.echo_dropped.fetch_add(1, Relaxed);
-                                sh.data.lock().unwrap().partial.clear();
-                                sh.version.fetch_add(1, Relaxed);
-                                continue;
-                            }
-                        }
-                    }
+                    // The live preview says whose words they are.
+                    None => live = Some((side, text)).filter(|l| !l.1.is_empty()),
                 }
-                match at {
-                    Some(at) if !text.is_empty() => publish_line(&sh, at, side, text, &cfg.save_dir),
-                    Some(_) => {
-                        sh.data.lock().unwrap().partial.clear();
-                        sh.version.fetch_add(1, Relaxed);
-                    }
-                    None => {
-                        // The live preview says whose words they are.
-                        sh.data.lock().unwrap().partial = if text.is_empty() { text } else { format!("{}: {text}", side.label()) };
-                        sh.version.fetch_add(1, Relaxed);
-                    }
-                }
+                show_preview(&sh, &joiner, &live);
             }
             Err(e) => sh.data.lock().unwrap().message = e,
         }
     }
+    // Stopping (the app closes): what is held back is final.
+    publish_lines(&sh, joiner.flush_all(), &cfg.save_dir, true);
 }
 
 #[cfg(test)]
@@ -1128,7 +1281,7 @@ mod echo_guard_tests {
 
     #[test]
     fn a_suspect_agent_sentence_waits_for_the_callers_words() {
-        let s = |id, side, start, end, level_db| Sentence { id, side, start, end, level_db, audio: vec![] };
+        let s = |id, side, start, end, level_db| Sentence { id, side, start, end, level_db, audio: vec![], continues: false };
         let mut backlog = std::collections::VecDeque::from([s(1, Side::Agent, 10.5, 13.5, -45.0), s(2, Side::Caller, 10.0, 14.0, -20.0)]);
         let mut callers = std::collections::VecDeque::from([caller(2, 10.0, 14.0, -20.0, None)]);
         assert_eq!(next_job(&backlog, &callers, None, 15.0), Some(1), "the caller sentence goes first");
@@ -1144,7 +1297,7 @@ mod echo_guard_tests {
 
     #[test]
     fn any_waiting_caller_sentence_it_overlaps_goes_first() {
-        let s = |id, side, start, end, level_db| Sentence { id, side, start, end, level_db, audio: vec![] };
+        let s = |id, side, start, end, level_db| Sentence { id, side, start, end, level_db, audio: vec![], continues: false };
         // caller sentence 2 was dropped from the backlog without text; caller sentence 3 still waits
         let backlog = std::collections::VecDeque::from([s(1, Side::Agent, 10.0, 14.0, -45.0), s(3, Side::Caller, 9.9, 14.5, -20.0)]);
         let callers = std::collections::VecDeque::from([caller(2, 8.0, 9.9, -20.0, None), caller(3, 9.9, 14.5, -20.0, None)]);
@@ -1160,10 +1313,31 @@ mod echo_guard_tests {
 
     #[test]
     fn the_original_is_transcribed_before_its_possible_copy() {
-        let s = |id, side, start, end| Sentence { id, side, start, end, level_db: -20.0, audio: vec![] };
+        let s = |id, side, start, end| Sentence { id, side, start, end, level_db: -20.0, audio: vec![], continues: false };
         // the caller copy happened to end first
         let backlog = std::collections::VecDeque::from([s(2, Side::Caller, 11.0, 12.8), s(1, Side::Agent, 10.0, 13.0)]);
         assert_eq!(next_job(&backlog, &std::collections::VecDeque::new(), None, 20.0), Some(1));
+    }
+
+    #[test]
+    fn an_echoed_piece_is_dropped_and_never_joined() {
+        let sh = new_shared(true);
+        let (mut heard, mut callers) = (std::collections::VecDeque::new(), std::collections::VecDeque::new());
+        let mut joiner = Joiner::new();
+        let mut no_reread = |_: &[f32]| -> Option<String> { panic!("nothing may be joined") };
+        let agent = speechlike(1, 2.0);
+        let piece = |side, start: f32, end: f32, text: &str| Piece { side, start, end, audio: vec![0.0; ((end - start) * 16_000.0) as usize], text: text.into(), continues: false };
+        // The agent asks; the caller starts a sentence that is still open (three words, no full stop)...
+        let a = piece(Side::Agent, 10.0, 12.0, "what's your name");
+        assert!(take_piece(&sh, &mut joiner, a, (1, -20.0), envelope(&agent), &mut heard, &mut callers, &mut no_reread).is_empty());
+        let c = piece(Side::Caller, 9.0, 10.6, "and my number");
+        assert!(take_piece(&sh, &mut joiner, c, (2, -20.0), envelope(&speechlike(4, 1.6)), &mut heard, &mut callers, &mut no_reread).is_empty());
+        // ...then the far end sends the agent's words back, 1 s later: close enough to join, but it is a copy.
+        let copy = piece(Side::Caller, 11.0, 13.0, "what's her name");
+        assert!(take_piece(&sh, &mut joiner, copy, (3, -26.0), envelope(&agent), &mut heard, &mut callers, &mut no_reread).is_empty());
+        assert_eq!(sh.echo_dropped.load(Relaxed), 1);
+        let lines: Vec<_> = joiner.flush_all().into_iter().map(|l| (l.side, l.text)).collect();
+        assert_eq!(lines, [(Side::Caller, "and my number".to_string()), (Side::Agent, "what's your name".to_string())]);
     }
 
     fn speechlike(seed: u32, secs: f32) -> Vec<f32> {
@@ -1280,6 +1454,84 @@ mod call_file_tests {
         assert!(second.exists());
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "[00:08] Caller: second\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A joiner holding one caller line (said at 3-5 s, not finished).
+    fn holding_a_line() -> Joiner {
+        let mut j = Joiner::new();
+        let p = Piece { side: Side::Caller, start: 3.0, end: 5.0, audio: vec![0.0; 32_000], text: "my number is".into(), continues: false };
+        assert!(j.add(p, &mut |_| None).is_empty());
+        j
+    }
+
+    #[test]
+    fn a_line_held_when_the_agent_presses_clear_is_still_saved() {
+        let dir = std::env::temp_dir().join(format!("clearspeak-held-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let h = TranscriptHandle(Arc::new(new_shared(true)));
+        let save = Some(dir.clone());
+        publish_line(&h.0, 2, Side::Agent, "your phone number please".into(), &save);
+        let mut j = holding_a_line();
+        let mut seen = h.clear_gen();
+        h.clear();
+        after_clear(&h.0, &mut j, &mut seen, &save);
+        assert!(j.is_empty());
+        let file = std::fs::read_to_string(h.save_path().unwrap()).unwrap();
+        assert!(file.ends_with("[00:05] Caller: my number is\n"), "{file}");
+        assert!(h.snapshot(10).0.is_empty(), "it was said before the Clear: not back in the emptied window");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_held_through_delete_all_does_not_bring_the_file_back() {
+        let dir = std::env::temp_dir().join(format!("clearspeak-held-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let h = TranscriptHandle(Arc::new(new_shared(true)));
+        let save = Some(dir.clone());
+        publish_line(&h.0, 2, Side::Agent, "your phone number please".into(), &save);
+        let first = h.save_path().unwrap();
+        std::fs::remove_file(&first).unwrap();
+        std::fs::remove_file(first.with_extension("jsonl")).unwrap();
+        let mut j = holding_a_line();
+        let mut seen = h.clear_gen();
+        h.clear();
+        after_clear(&h.0, &mut j, &mut seen, &save);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "no file came back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_held_at_call_end_lands_in_that_calls_file() {
+        let dir = std::env::temp_dir().join(format!("clearspeak-held-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = TranscriptHandle(Arc::new(new_shared(true)));
+        h.set_call_mode(true);
+        let save = Some(dir.clone());
+        let stem = dir.join("call1");
+        h.begin_call(stem.clone(), "Call 1", 0);
+        call_started_at(&h, 1);
+        let mut j = holding_a_line();
+        h.end_call();
+        // The call ended at 4 s; the line ended at 5 s, inside the call's tail.
+        call_ended_at(&h, 4);
+        // What the worker does when it sees the call end: the held line goes out at once, with its own time.
+        assert_ne!(h.0.flush_gen.load(Relaxed), 0);
+        publish_lines(&h.0, j.boundary(h.0.boundary_ms.load(Relaxed) as f32 / 1000.0), &save, true);
+        let file = std::fs::read_to_string(stem_with(&stem, "txt")).unwrap();
+        assert!(file.contains("Caller: my number is"), "{file}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_held_when_the_transcript_is_switched_off_is_published() {
+        // The worker flushes the joiner when it sees the switch-off; the line is published like any other.
+        let h = TranscriptHandle(Arc::new(new_shared(true)));
+        let mut j = holding_a_line();
+        h.set_enabled(false);
+        publish_lines(&h.0, j.flush_all(), &None, true);
+        assert_eq!(h.snapshot(10).0.len(), 1);
+        assert_eq!(h.snapshot(10).0[0].text, "my number is");
     }
 
     /// Sets the current call's start (seconds since start) as if `begin_call` ran then.

@@ -421,6 +421,45 @@ fn disabled_select<'a>(state: &MainState, label: &'a str, value: &'a str) -> Ele
 /// A device dropdown. With a saved choice that is listed, that device is shown. With nothing saved, the system default
 /// device (`default_id`) is shown by its real name, as the engine is using it; `placeholder` appears only when neither
 /// is in the list (a saved device that is unplugged, or the default is not one of `options`).
+/// The microphone picker. The chosen microphone stays shown by its name while it is unplugged (or back under a new
+/// id), instead of an empty box that read "Default microphone" although the default was never used.
+fn mic_select(state: &MainState) -> Element<'static, Message> {
+    let options = crate::device_rules::only_virtual(&state.devices.capture, false);
+    let selected = match (&state.settings.physical_mic_device_id, &state.settings.physical_mic_name) {
+        (Some(id), name) => options
+            .iter()
+            .find(|d| &d.id == id)
+            .or_else(|| name.as_ref().and_then(|n| options.iter().find(|d| &d.label == n)))
+            .cloned()
+            .or_else(|| Some(DeviceOption { id: id.clone(), label: name.clone().unwrap_or_else(|| "Chosen microphone".into()) })),
+        (None, _) => state.devices.default_capture.as_deref().and_then(|id| options.iter().find(|d| d.id == id).cloned()),
+    };
+    pick_list(options, selected, Message::SelectPhysicalMic)
+        .placeholder("Default microphone")
+        .width(Length::Fill)
+        .padding([9, 12])
+        .text_size(13)
+        .style(style::select)
+        .into()
+}
+
+/// Under the picker while the chosen microphone is unplugged: ClearSpeak waits for it and never talks on another one.
+fn mic_missing_hint(state: &MainState) -> Element<'static, Message> {
+    let waiting = state.handles.counters.capture_waiting.load(std::sync::atomic::Ordering::Relaxed);
+    if !waiting || state.settings.physical_mic_device_id.is_none() {
+        return column![].into();
+    }
+    let t = style::tokens_for(state.settings.theme_dark);
+    let name = state.settings.physical_mic_name.clone().unwrap_or_else(|| "The chosen microphone".into());
+    text(format!(
+        "{name} is not connected. ClearSpeak is waiting for it and uses it as soon as it is plugged in; it does not \
+         switch to another microphone."
+    ))
+    .size(12)
+    .color(t.danger)
+    .into()
+}
+
 fn device_select<'a>(
     options: Vec<DeviceOption>,
     selected_id: &Option<String>,
@@ -1602,13 +1641,8 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
                     ]
                     .spacing(10)
                     .align_y(iced::Alignment::Center),
-                    device_select(
-                        crate::device_rules::only_virtual(&state.devices.capture, false),
-                        &state.settings.physical_mic_device_id,
-                        state.devices.default_capture.as_deref(),
-                        "Default microphone",
-                        Message::SelectPhysicalMic,
-                    ),
+                    mic_select(state),
+                    mic_missing_hint(state),
                     bluetooth_hint(state),
                     if allowed(state).nc || allowed(state).bvc {
                         switch_row(
@@ -1643,10 +1677,13 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
                 .into(),
             );
 
+            // Refresh only reloads the list: it used to switch to the Windows default, and agents pressing it to see
+            // a new headset lost the one they had chosen. The default is used only when asked for.
             let refresh = row![
-                text("Changed headset? Refresh switches to the default.").size(12).color(t.muted),
+                text("New headset? Refresh the list.").size(12).color(t.muted),
                 container(text("")).width(Length::Fill),
-                btn(text("Refresh").size(12).font(bold()).color(t.primary)).padding([4, 6]).on_press(Message::UseDefaultDevices).style(style::text_button),
+                btn(text("Refresh").size(12).font(bold()).color(t.primary)).padding([4, 6]).on_press(Message::RefreshDevices).style(style::text_button),
+                btn(text("Use Windows default").size(12).font(bold()).color(t.primary)).padding([4, 6]).on_press(Message::UseDefaultDevices).style(style::text_button),
             ]
             .spacing(6)
             .align_y(iced::Alignment::Center);
@@ -2437,6 +2474,9 @@ fn transcript_tab(state: &MainState) -> Element<'_, Message> {
     let recording = state.handles.recording();
     if let Some(rec) = &recording {
         col = col.push(recording_line(rec, &t));
+        if let Some(p) = live_form_panel(state, &t) {
+            col = col.push(p);
+        }
     }
     if transcript_now || recording.is_some() {
         let (lines, partial) = state.handles.transcript.snapshot(500);
@@ -2560,6 +2600,12 @@ fn recent_recordings_list<'a>(state: &'a MainState, t: &style::Tokens) -> Elemen
             };
             let b = btn(text(label).size(13)).padding([6, 14]).style(if status == "done" { style::primary } else { style::outline });
             line = line.push(if open { b.on_press(Message::OpenCallForm(r.path.clone())) } else { b });
+            if matches!(status, "failed" | "unavailable") && r.has_transcript {
+                line = line.push(btn(text("Fill again").size(13)).padding([6, 14]).on_press(Message::FillCallForm(r.path.clone())).style(style::outline));
+            }
+        } else if r.has_transcript {
+            // Recorded before forms were filled (or with the form switched off): fill it now.
+            line = line.push(btn(text("Fill form").size(13)).padding([6, 14]).on_press(Message::FillCallForm(r.path.clone())).style(style::outline));
         }
         col = col.push(line);
     }
@@ -2616,6 +2662,41 @@ fn call_form_panel<'a>(f: &'a crate::call_form::Shown, note: Option<&'a String>,
     container(col).padding(14).style(style::soft_box).into()
 }
 
+/// During a recorded call: what has been heard so far for the form (phone, email, ZIP, state), each with Copy. The
+/// rest of the form is filled after the call.
+fn live_form_panel<'a>(state: &'a MainState, t: &style::Tokens) -> Option<Element<'a, Message>> {
+    let lf = state.live_form.as_ref()?;
+    let mut col = column![row![
+        text("\u{25CF}").size(11).color(t.success),
+        text("Call form, live").size(15).font(bold()).width(Length::Fill),
+        text("The rest is filled after the call").size(12).color(t.muted),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center)]
+    .spacing(8);
+    if lf.rows.is_empty() {
+        let transcript_on = crate::license_gate::locked_or(state.handles.server().rules.transcript, state.settings.transcript_on);
+        let why = if transcript_on {
+            "Listening for a phone number, email, ZIP or state..."
+        } else {
+            "Needs the live transcript (Live captions tab)."
+        };
+        col = col.push(text(why).size(13).color(t.muted));
+    }
+    for (label, value) in &lf.rows {
+        col = col.push(
+            row![
+                text(label.as_str()).size(13).width(Length::Fixed(160.0)),
+                text(value.as_str()).size(14).font(bold()).width(Length::Fill),
+                btn(text("Copy").size(12)).padding([4, 12]).on_press(Message::CopyLiveValue(value.clone())).style(style::outline),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center),
+        );
+    }
+    Some(container(col).padding(14).style(style::soft_box).into())
+}
+
 /// Call recording: on/off, and which of the three ways finds where each call starts and ends.
 fn recording_tab(state: &MainState) -> Element<'_, Message> {
     use crate::call_session::{METHOD_API, METHOD_EYEBEAM, METHOD_SCREEN, METHOD_VOICE};
@@ -2655,17 +2736,29 @@ fn recording_tab(state: &MainState) -> Element<'_, Message> {
         None if record_now => col = col.push(text("Waiting for a call.").size(13).color(t.muted)),
         None => {}
     }
+    if let Some(p) = live_form_panel(state, &t) {
+        col = col.push(p);
+    }
+    let form_lock = state.handles.server().rules.call_form;
+    let form_about = match form_lock {
+        crate::license_gate::Mode::Agent => {
+            "During a call, phone, email, ZIP and state show here as they are said. After the call, the whole CRM form is filled on this PC, for you to check and copy."
+        }
+        crate::license_gate::Mode::On => "Kept on by your admin. During a call the key details show here; after it, the whole form is filled.",
+        crate::license_gate::Mode::Off => "Switched off by your admin.",
+    };
     col = col.push(
         row![
             column![
                 text("Fill the call form").size(14).font(bold()),
-                text("After each call, the CRM form is filled from the transcript on this PC, for you to check and copy.")
-                    .size(12)
-                    .color(t.muted),
+                text(form_about).size(12).color(t.muted),
             ]
             .spacing(2)
             .width(Length::Fill),
-            toggler(s.call_form_on).on_toggle(Message::ToggleCallForm).size(22).style(style::toggle),
+            toggler(crate::call_form::enabled(form_lock, s.call_form_on))
+                .on_toggle_maybe((form_lock == crate::license_gate::Mode::Agent).then_some(Message::ToggleCallForm))
+                .size(22)
+                .style(style::toggle),
         ]
         .spacing(24)
         .align_y(iced::Alignment::Center),
@@ -2809,14 +2902,9 @@ fn devices_tab(state: &MainState, wide: bool) -> Element<'_, Message> {
             select_row(
                 state,
                 "Input device",
-                device_select(
-                    crate::device_rules::only_virtual(&state.devices.capture, false),
-                    &state.settings.physical_mic_device_id,
-                    state.devices.default_capture.as_deref(),
-                    "Default microphone",
-                    Message::SelectPhysicalMic,
-                ),
+                mic_select(state),
             ),
+            mic_missing_hint(state),
             hrule(),
             row![
                 glyph_icon(icons::PULSE, 15.0, if signal { t.success } else { t.muted }),

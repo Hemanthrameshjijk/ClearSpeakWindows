@@ -144,6 +144,9 @@ pub struct Settings {
     /// takes effect on next launch, not live.
     #[serde(default)]
     pub physical_mic_device_id: Option<String>,
+    /// Name of the chosen microphone ("Headset (Jabra Evolve2 65)"), shown in the picker while it is unplugged.
+    #[serde(default)]
+    pub physical_mic_name: Option<String>,
     /// Whether the "Monitor (hear processed mic locally)" diagnostic path is
     /// enabled - default OFF. When on (and `monitor_device_id` is set), the
     /// fully-processed mic signal (after Noise/BVC/Studio) is also
@@ -387,6 +390,7 @@ impl Default for Settings {
             virtual_speaker_source_id: None,
             call_audio_on: false,
             physical_mic_device_id: None,
+            physical_mic_name: None,
             monitor_enabled: false,
             virtual_mic_on: true,
             monitor_device_id: None,
