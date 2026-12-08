@@ -6,6 +6,7 @@ members = [
     "crates/noise-engine",
     "crates/bvc-hush",
     "crates/audio-io",
+    "crates/sip-phone",
     "crates/aec",
     "crates/driver-transport",
     "crates/tse-engine",

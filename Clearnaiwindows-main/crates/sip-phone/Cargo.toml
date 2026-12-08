@@ -1,0 +1,15 @@
+[package]
+name = "sip-phone"
+version.workspace = true
+edition.workspace = true
+description = "ClearSpeak's built-in softphone: SIP account, calls, hold, transfer, conference, DTMF, recording"
+
+[dependencies]
+dsp-core = { path = "../dsp-core" }
+# SIP signalling (RFC 3261, digest auth, dialogs). MIT. Only UDP/TCP for now: no TLS, WebSocket or SRV-DNS features,
+# so no extra crypto library is linked; TLS (`rustls-ring`) is a later step.
+rsipstack = { version = "0.8.12", default-features = false, features = ["platform-tokio", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-util = "0.7.18"
+serde = { version = "1", features = ["derive"] }
+hound = "3.5"
