@@ -126,6 +126,8 @@ pub enum Tab {
     CallAudio,
     Transcript,
     Recording,
+    /// The CRM form of the call, filled live; its questions.
+    CallForm,
     Devices,
     Advanced,
     /// Reached from the sidebar's profile entry; not in the navigation list.
@@ -133,7 +135,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [Tab::Home, Tab::Microphone, Tab::CallAudio, Tab::Transcript, Tab::Recording, Tab::Devices, Tab::Advanced];
+    pub const ALL: [Tab; 8] = [Tab::Home, Tab::Microphone, Tab::CallAudio, Tab::Transcript, Tab::Recording, Tab::CallForm, Tab::Devices, Tab::Advanced];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -142,6 +144,7 @@ impl Tab {
             Tab::CallAudio => "Call audio",
             Tab::Transcript => "Transcript",
             Tab::Recording => "Call recording",
+            Tab::CallForm => "Call form",
             Tab::Devices => "Devices",
             Tab::Advanced => "Advanced",
             Tab::Profile => "Profile",

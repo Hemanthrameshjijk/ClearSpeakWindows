@@ -141,6 +141,9 @@ struct MainState {
     call_form_note: Option<String>,
     /// During a recorded call: what the patterns have heard so far (phone, email, ZIP, state), shown live.
     live_form: Option<LiveForm>,
+    /// Call form tab: the questions being edited (None: not editing) and the result line of Save.
+    form_draft: Option<Vec<DraftQ>>,
+    form_note: Option<String>,
     cpu_percent: Option<f32>,
     /// Problems to show as a banner (every tab and the collapsed bar); `logged_alerts` remembers which keys were
     /// already written to the log so each problem is logged once when it appears and once when it clears.
@@ -248,6 +251,8 @@ impl MainState {
             call_form: None,
             call_form_note: None,
             live_form: None,
+            form_draft: None,
+            form_note: None,
             cpu_percent: None,
             alerts: Vec::new(),
             logged_alerts: Vec::new(),
@@ -512,6 +517,24 @@ pub enum Message {
     CopyCallForm,
     /// Copy one live call form value (during the call).
     CopyLiveValue(String),
+    /// Call form tab: change one answer (question key, text), copy every answer, start a new call's form.
+    LiveFormEdit(String, String),
+    CopyLiveForm,
+    LiveFormNewCall,
+    /// Call form tab, the questions editor (only when the admin leaves the form to the agent): open it, change a
+    /// question's label / type / options / hint, add, remove, move up, start from a preset (true: the CRM form,
+    /// false: the built-in form), save, cancel.
+    FormEditStart,
+    FormEditLabel(usize, String),
+    FormEditKind(usize, &'static str),
+    FormEditOptions(usize, String),
+    FormEditHint(usize, String),
+    FormEditAdd,
+    FormEditRemove(usize),
+    FormEditUp(usize),
+    FormEditPreset(bool),
+    FormEditSave,
+    FormEditCancel,
     /// Fill (or fill again) the form of this recording (its WAV path).
     FillCallForm(std::path::PathBuf),
     CloseCallForm,
@@ -730,10 +753,16 @@ pub mod repaint {
 
     static GEN: AtomicU32 = AtomicU32::new(0);
     static TICKS: AtomicU32 = AtomicU32::new(0);
+    /// Ticks still to paint whole after a scroll: a scroll's last frames can come after its last event.
+    static AFTER_SCROLL: AtomicU32 = AtomicU32::new(0);
 
-    /// Each 250 ms tick: every 8th (2 s) paints the window whole.
+    /// Each 250 ms tick: whole for the second after a scroll, and every 4th (1 s) anyway.
     pub fn tick() {
-        if TICKS.fetch_add(1, Relaxed) % 8 == 7 {
+        let left = AFTER_SCROLL.load(Relaxed);
+        if left > 0 {
+            AFTER_SCROLL.store(left - 1, Relaxed);
+            whole();
+        } else if TICKS.fetch_add(1, Relaxed) % 4 == 3 {
             whole();
         }
     }
@@ -741,6 +770,12 @@ pub mod repaint {
     /// The next frame is painted whole.
     pub fn whole() {
         GEN.fetch_add(1, Relaxed);
+    }
+
+    /// A scroll: the next frame and the next second's are painted whole.
+    pub fn scrolled() {
+        whole();
+        AFTER_SCROLL.store(4, Relaxed);
     }
 
     /// `c` moved by an invisible step that is different for each [`whole`] (at most 0.0001; one screen step is
@@ -753,7 +788,7 @@ pub mod repaint {
 
 fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
     if matches!(message, Message::Scrolled) {
-        repaint::whole();
+        repaint::scrolled();
         return iced::Task::none();
     }
     // Another launch of the window (tray "Open", the Start menu) asks this one to come to the front.
@@ -953,6 +988,15 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
         }
         return iced::Task::none();
     }
+    if matches!(message, Message::CopyLiveForm) {
+        if let Screen::Main(state) = screen {
+            if let Some(lf) = &state.live_form {
+                crate::log_info!("[action] copy the live call form");
+                return iced::clipboard::write(lf.copy_text());
+            }
+        }
+        return iced::Task::none();
+    }
     if let Message::CopyLiveValue(v) = &message {
         crate::log_info!("[action] copy a live call form value");
         return iced::clipboard::write(v.clone());
@@ -1121,45 +1165,216 @@ fn feature_forced(state: &MainState) -> crate::license_gate::Allowed {
 }
 
 /// True when `message` would switch off something the admin's policy keeps on. Such clicks are ignored.
-/// The live call form of the call being recorded.
+/// The Call form tab: the form of the call going on now (or the last one), filled live from the transcript. Works
+/// with or without call recording: without it, the call is everything since "New call" (or since the transcript was
+/// cleared); with it, each recorded call starts a fresh form and, after the call, the model's answers fill what the
+/// patterns could not.
 pub(crate) struct LiveForm {
-    /// The transcript's line count when the call started: only lines after it are this call's.
+    /// The transcript's line count when this call started: only lines after it are this call's.
     from: usize,
-    form: Vec<crate::call_form::Field>,
-    pub(crate) rows: Vec<(String, String)>,
+    /// The transcript's total at the last read: nothing is recomputed while it stays the same.
+    seen: usize,
+    pub(crate) form: Vec<crate::call_form::Field>,
+    /// What the patterns (and, after a recorded call, the model) found, by question key.
+    pub(crate) found: serde_json::Map<String, serde_json::Value>,
+    /// What the agent typed over it, by question key: never overwritten.
+    pub(crate) edits: std::collections::BTreeMap<String, String>,
+    /// This form belongs to a recorded call (started at this time); after it ends, its model answers are looked for.
+    pub(crate) recorded_at: Option<std::time::SystemTime>,
+    pub(crate) in_call: bool,
+    /// "done" once the model's answers were read for this call.
+    pub(crate) model: Option<String>,
     read_at: std::time::Instant,
+    model_read_at: std::time::Instant,
 }
 
-/// Once a second during a recorded call: the patterns over this call's lines so far. Nothing between calls.
+impl LiveForm {
+    fn new(from: usize) -> Self {
+        LiveForm {
+            from,
+            seen: usize::MAX,
+            form: crate::call_form::load_form(),
+            found: serde_json::Map::new(),
+            edits: Default::default(),
+            recorded_at: None,
+            in_call: false,
+            model: None,
+            read_at: std::time::Instant::now() - Duration::from_secs(5),
+            model_read_at: std::time::Instant::now() - Duration::from_secs(5),
+        }
+    }
+
+    /// The answer shown for a question: the agent's edit, else what was found.
+    pub(crate) fn value(&self, key: &str) -> String {
+        if let Some(e) = self.edits.get(key) {
+            return e.clone();
+        }
+        match self.found.get(key) {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "),
+            _ => String::new(),
+        }
+    }
+
+    /// Every answered question as "Label: value" lines, for pasting into the CRM.
+    pub(crate) fn copy_text(&self) -> String {
+        self.form.iter().map(|f| (f, self.value(&f.key))).filter(|(_, v)| !v.is_empty()).map(|(f, v)| format!("{}: {v}", f.label)).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Once a second: the patterns over this call's transcript so far, a fresh form when a recorded call starts, and
+/// the model's answers once the recorded call's form is filled. Nothing when the form is switched off.
 fn update_live_form(state: &mut MainState) {
     let on = crate::call_form::enabled(state.handles.server().rules.call_form, state.settings.call_form_on);
-    if !on || state.handles.recording().is_none() {
+    if !on {
         state.live_form = None;
         return;
     }
-    let lf = state.live_form.get_or_insert_with(|| LiveForm {
-        from: state.handles.transcript.since(usize::MAX).0,
-        form: crate::call_form::load_form(),
-        rows: Vec::new(),
-        read_at: std::time::Instant::now() - Duration::from_secs(5),
-    });
-    if lf.read_at.elapsed() < Duration::from_secs(1) {
+    let recording = state.handles.recording().is_some();
+    let total_now = state.handles.transcript.since(usize::MAX).0;
+    let lf = state.live_form.get_or_insert_with(|| LiveForm::new(if recording { total_now } else { 0 }));
+    if recording && !lf.in_call {
+        // A recorded call starts: a fresh form for it.
+        *lf = LiveForm::new(total_now);
+        lf.recorded_at = Some(std::time::SystemTime::now());
+        lf.in_call = true;
+    } else if !recording && lf.in_call {
+        lf.in_call = false;
+    }
+    if lf.read_at.elapsed() >= Duration::from_secs(1) {
+        lf.read_at = std::time::Instant::now();
+        let (total, lines, _) = state.handles.transcript.since(lf.from);
+        if total < lf.from {
+            lf.from = 0; // the transcript was cleared
+            lf.seen = usize::MAX;
+        }
+        if total != lf.seen && lf.model.is_none() {
+            lf.seen = total;
+            let lines: Vec<crate::call_form::Line> = lines
+                .into_iter()
+                .map(|l| crate::call_form::Line {
+                    side: if l.side == asr_onnx::pipeline::Side::Caller { "Caller".into() } else { "Agent".into() },
+                    secs: l.at_secs,
+                    text: l.text,
+                })
+                .collect();
+            lf.found = crate::call_form::live_values(&lf.form, &lines);
+        }
+    }
+    // After a recorded call: the model's answers fill the questions still empty (the agent's edits stay).
+    if let (Some(at), false, None) = (lf.recorded_at, lf.in_call, &lf.model) {
+        if lf.model_read_at.elapsed() >= Duration::from_secs(3) {
+            lf.model_read_at = std::time::Instant::now();
+            let dir = crate::setup::app_data_dir().join("transcripts");
+            let call = crate::transcript_files::recent_recordings(&dir, 3).into_iter().find(|r| r.modified >= at - Duration::from_secs(5));
+            if let Some(r) = call {
+                let path = crate::call_form::form_path(&r.path);
+                if let Some(shown) = crate::call_form::read_shown(&path, &lf.form).filter(|s| s.status != "pending") {
+                    for (key, _, v) in shown.rows {
+                        let empty = lf.found.get(&key).is_none_or(|x| x.is_null() || x.as_str() == Some(""));
+                        if empty && !v.is_empty() {
+                            lf.found.insert(key, serde_json::Value::String(v));
+                        }
+                    }
+                    lf.model = Some(shown.status);
+                }
+            }
+        }
+    }
+}
+
+/// One question in the Call form tab's editor, as typed.
+#[derive(Debug, Clone)]
+pub(crate) struct DraftQ {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) kind: &'static str,
+    /// The choices, comma separated (choice and multi questions).
+    pub(crate) options: String,
+    /// What the question means, for the model.
+    pub(crate) hint: String,
+}
+
+fn draft_of(form: &[crate::call_form::Field]) -> Vec<DraftQ> {
+    form.iter()
+        .map(|f| DraftQ { key: f.key.clone(), label: f.label.clone(), kind: crate::call_form::kind_name(f.kind), options: f.options.join(", "), hint: f.description.clone() })
+        .collect()
+}
+
+fn form_of(draft: &[DraftQ]) -> Vec<crate::call_form::Field> {
+    draft
+        .iter()
+        .map(|d| crate::call_form::Field {
+            key: d.key.clone(),
+            label: d.label.clone(),
+            kind: crate::call_form::kind_of(d.kind),
+            options: d.options.split(',').map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect(),
+            description: d.hint.clone(),
+        })
+        .collect()
+}
+
+/// The questions editor. The admin's lock is checked here too: the buttons are hidden then, but a click that slips
+/// through changes nothing.
+fn edit_form(state: &mut MainState, message: Message) {
+    if !crate::call_form::form_editable(crate::call_form::admin_mode()) {
+        state.form_draft = None;
+        state.form_note = Some("Your admin sets the questions.".into());
         return;
     }
-    lf.read_at = std::time::Instant::now();
-    let (total, lines, _) = state.handles.transcript.since(lf.from);
-    if total < lf.from {
-        lf.from = 0; // the transcript was cleared
+    let draft = state.form_draft.get_or_insert_with(|| draft_of(&crate::call_form::load_form()));
+    let blank = || DraftQ { key: String::new(), label: String::new(), kind: "text", options: String::new(), hint: String::new() };
+    match message {
+        Message::FormEditStart => state.form_note = None,
+        Message::FormEditLabel(i, v) => {
+            if let Some(q) = draft.get_mut(i) {
+                q.label = v;
+            }
+        }
+        Message::FormEditKind(i, k) => {
+            if let Some(q) = draft.get_mut(i) {
+                q.kind = k;
+            }
+        }
+        Message::FormEditOptions(i, v) => {
+            if let Some(q) = draft.get_mut(i) {
+                q.options = v;
+            }
+        }
+        Message::FormEditHint(i, v) => {
+            if let Some(q) = draft.get_mut(i) {
+                q.hint = v;
+            }
+        }
+        Message::FormEditAdd => draft.push(blank()),
+        Message::FormEditRemove(i) if i < draft.len() => {
+            draft.remove(i);
+        }
+        Message::FormEditUp(i) if i > 0 && i < draft.len() => draft.swap(i, i - 1),
+        Message::FormEditPreset(crm) => {
+            *draft = draft_of(&if crm { crate::call_form::crm_form() } else { crate::call_form::default_form() });
+            state.form_note = Some("Not saved yet: check the questions, then Save.".into());
+        }
+        Message::FormEditSave => match crate::call_form::save_local_form(&form_of(draft)) {
+            Ok(form) => {
+                crate::log_info!("[action] call form questions saved ({} questions)", form.len());
+                state.form_draft = None;
+                state.form_note = Some(format!("Saved {} questions. They are used from the next call.", form.len()));
+                if let Some(lf) = state.live_form.as_mut() {
+                    if !lf.in_call {
+                        lf.form = crate::call_form::load_form();
+                        lf.seen = usize::MAX;
+                    }
+                }
+            }
+            Err(e) => state.form_note = Some(e),
+        },
+        Message::FormEditCancel => {
+            state.form_draft = None;
+            state.form_note = None;
+        }
+        _ => {}
     }
-    let lines: Vec<crate::call_form::Line> = lines
-        .into_iter()
-        .map(|l| crate::call_form::Line {
-            side: if l.side == asr_onnx::pipeline::Side::Caller { "Caller".into() } else { "Agent".into() },
-            secs: l.at_secs,
-            text: l.text,
-        })
-        .collect();
-    lf.rows = crate::call_form::live(&lf.form, &lines);
 }
 
 fn blocked_by_policy(state: &MainState, message: &Message) -> bool {
@@ -1478,7 +1693,28 @@ fn update_main(state: &mut MainState, message: Message) {
                 });
             }
         }
-        Message::CopyCallForm | Message::CopyLiveValue(_) => {} // handled in `update` (needs the clipboard task)
+        Message::CopyCallForm | Message::CopyLiveValue(_) | Message::CopyLiveForm => {} // handled in `update` (needs the clipboard task)
+        Message::LiveFormEdit(key, v) => {
+            if let Some(lf) = state.live_form.as_mut() {
+                lf.edits.insert(key, v);
+            }
+        }
+        Message::LiveFormNewCall => {
+            let total = state.handles.transcript.since(usize::MAX).0;
+            state.live_form = Some(LiveForm::new(total));
+            crate::log_info!("[action] call form: new call");
+        }
+        Message::FormEditStart
+        | Message::FormEditLabel(..)
+        | Message::FormEditKind(..)
+        | Message::FormEditOptions(..)
+        | Message::FormEditHint(..)
+        | Message::FormEditAdd
+        | Message::FormEditRemove(_)
+        | Message::FormEditUp(_)
+        | Message::FormEditPreset(_)
+        | Message::FormEditSave
+        | Message::FormEditCancel => edit_form(state, message),
         Message::FillCallForm(wav) => {
             if crate::call_form::enabled(state.handles.server().rules.call_form, state.settings.call_form_on) {
                 crate::log_info!("[action] fill a call form");

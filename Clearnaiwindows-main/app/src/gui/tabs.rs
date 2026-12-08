@@ -520,6 +520,7 @@ fn tab_body(state: &MainState, wide: bool, win_w: f32) -> Element<'_, Message> {
         Tab::CallAudio => call_audio_tab(state),
         Tab::Transcript => transcript_tab(state),
         Tab::Recording => recording_tab(state),
+        Tab::CallForm => call_form_tab(state),
         Tab::Devices => devices_tab(state, wide),
         Tab::Advanced => advanced_tab(state, wide),
         Tab::Profile => profile_tab(state),
@@ -534,6 +535,7 @@ fn page_text(tab: Tab) -> (&'static str, &'static str, &'static str) {
         Tab::CallAudio => ("CALL AUDIO", "Make the caller easier to hear.", "Control incoming audio cleanup separately from your microphone."),
         Tab::Transcript => ("TRANSCRIPT", "Keep the conversation in view.", "Search and save a live transcript from your calls."),
         Tab::Recording => ("CALL RECORDING", "Every call, recorded on its own.", "Choose how ClearSpeak knows when each call starts and ends."),
+        Tab::CallForm => ("CALL FORM", "The CRM form, filled as they talk.", "Name, phone and address appear as the caller says them. Check, correct and copy."),
         Tab::Devices => ("DEVICES", "Route your audio clearly.", "Choose which devices ClearSpeak should listen to and play through."),
         Tab::Advanced => ("ADVANCED", "Fine-tune your workspace.", "Choose the models, shortcuts, and system behavior that fit your setup."),
         Tab::Profile => ("PROFILE", "Who is using ClearSpeak.", "Your name and license. They stay on this PC."),
@@ -548,6 +550,7 @@ fn nav_hint(tab: Tab) -> &'static str {
         Tab::CallAudio => "Incoming sound",
         Tab::Transcript => "Live captions",
         Tab::Recording => "Every call saved",
+        Tab::CallForm => "Filled as they talk",
         Tab::Devices => "Audio routing",
         Tab::Advanced => "Fine-tune ClearSpeak",
         Tab::Profile => "Your account",
@@ -562,6 +565,7 @@ fn nav_icon(tab: Tab) -> &'static [u8] {
         Tab::CallAudio => icons::PHONE,
         Tab::Transcript => icons::DOC,
         Tab::Recording => icons::PHONE,
+        Tab::CallForm => icons::CLIPBOARD,
         Tab::Devices => icons::DEVICES,
         Tab::Advanced => icons::SLIDERS,
         Tab::Profile => icons::USER,
@@ -602,6 +606,11 @@ fn page_action(state: &MainState) -> Element<'_, Message> {
             None if crate::license_gate::locked_or(state.handles.server().rules.record, state.settings.record_calls) => {
                 chip("Waiting for a call", ChipKind::Ok, dark)
             }
+            None => chip("Off", ChipKind::Off, dark),
+        },
+        Tab::CallForm => match &state.live_form {
+            Some(lf) if lf.in_call => chip("On a call", ChipKind::Ok, dark),
+            Some(_) => chip("Ready", ChipKind::Ok, dark),
             None => chip("Off", ChipKind::Off, dark),
         },
         Tab::Devices => icon_button(super::icons::REFRESH, "Refresh devices", Message::RefreshDevices, style::outline, t.muted_strong),
@@ -2662,39 +2671,173 @@ fn call_form_panel<'a>(f: &'a crate::call_form::Shown, note: Option<&'a String>,
     container(col).padding(14).style(style::soft_box).into()
 }
 
-/// During a recorded call: what has been heard so far for the form (phone, email, ZIP, state), each with Copy. The
-/// rest of the form is filled after the call.
+/// What has been heard so far for the call form (name, phone, address, ...), each with Copy; the whole form is in
+/// the Call form tab.
 fn live_form_panel<'a>(state: &'a MainState, t: &style::Tokens) -> Option<Element<'a, Message>> {
     let lf = state.live_form.as_ref()?;
     let mut col = column![row![
         text("\u{25CF}").size(11).color(t.success),
         text("Call form, live").size(15).font(bold()).width(Length::Fill),
-        text("The rest is filled after the call").size(12).color(t.muted),
+        btn(text("Open the Call form").size(12)).padding([4, 12]).on_press(Message::SelectTab(Tab::CallForm)).style(style::outline),
     ]
     .spacing(8)
     .align_y(iced::Alignment::Center)]
     .spacing(8);
-    if lf.rows.is_empty() {
-        let transcript_on = crate::license_gate::locked_or(state.handles.server().rules.transcript, state.settings.transcript_on);
-        let why = if transcript_on {
-            "Listening for a phone number, email, ZIP or state..."
-        } else {
-            "Needs the live transcript (Live captions tab)."
-        };
-        col = col.push(text(why).size(13).color(t.muted));
-    }
-    for (label, value) in &lf.rows {
+    let mut any = false;
+    for f in &lf.form {
+        let value = lf.value(&f.key);
+        if value.is_empty() {
+            continue;
+        }
+        any = true;
         col = col.push(
             row![
-                text(label.as_str()).size(13).width(Length::Fixed(160.0)),
-                text(value.as_str()).size(14).font(bold()).width(Length::Fill),
-                btn(text("Copy").size(12)).padding([4, 12]).on_press(Message::CopyLiveValue(value.clone())).style(style::outline),
+                text(f.label.as_str()).size(13).width(Length::Fixed(160.0)),
+                text(value.clone()).size(14).font(bold()).width(Length::Fill),
+                btn(text("Copy").size(12)).padding([4, 12]).on_press(Message::CopyLiveValue(value)).style(style::outline),
             ]
             .spacing(12)
             .align_y(iced::Alignment::Center),
         );
     }
+    if !any {
+        col = col.push(text(live_form_waiting(state)).size(13).color(t.muted));
+    }
     Some(container(col).padding(14).style(style::soft_box).into())
+}
+
+fn live_form_waiting(state: &MainState) -> &'static str {
+    if crate::license_gate::locked_or(state.handles.server().rules.transcript, state.settings.transcript_on) {
+        "Listening for the caller's name, phone, address and email..."
+    } else {
+        "Needs the live transcript: switch it on in the Transcript tab."
+    }
+}
+
+/// The Call form tab: this call's answers, filled as they are said (each can be corrected and copied), and the
+/// questions themselves (changed here when the admin leaves the form to the agent).
+fn call_form_tab(state: &MainState) -> Element<'_, Message> {
+    let t = style::tokens_for(state.settings.theme_dark);
+    let mode = crate::call_form::admin_mode();
+    let on = crate::call_form::enabled(state.handles.server().rules.call_form, state.settings.call_form_on);
+    let mut col = column![].spacing(18);
+    if !on {
+        let why = if mode == crate::license_gate::Mode::Off {
+            "Switched off by your admin."
+        } else {
+            "The call form is switched off. Switch it on in the Call recording tab (Fill the call form)."
+        };
+        col = col.push(text(why).size(13).color(t.muted));
+    } else if let Some(lf) = &state.live_form {
+        let recorded = lf.recorded_at.is_some();
+        let about = match (lf.in_call, recorded, lf.model.as_deref()) {
+            (true, _, _) => "On a call: answers appear as they are said. Correct anything by typing over it.",
+            (false, true, None) => "Call ended: the rest of the form is being filled (it takes a minute or two).",
+            (false, true, Some("done")) => "Filled. Check every answer before you paste it into the CRM.",
+            (false, true, Some(_)) => "Only what was heard during the call could be filled.",
+            (false, false, _) => "From the live transcript (this call is not recorded, so only what was heard is filled). Press New call when the next call starts.",
+        };
+        let mut form_col = column![
+            row![
+                text("This call").size(16).font(bold()).width(Length::Fill),
+                btn(text("Copy all").size(13)).padding([6, 14]).on_press(Message::CopyLiveForm).style(style::primary),
+                btn(text("New call").size(13)).padding([6, 14]).on_press(Message::LiveFormNewCall).style(style::outline),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center),
+            text(about).size(13).color(t.muted),
+        ]
+        .spacing(10);
+        if lf.found.is_empty() && lf.edits.is_empty() {
+            form_col = form_col.push(text(live_form_waiting(state)).size(13).color(t.muted));
+        }
+        for f in &lf.form {
+            let value = lf.value(&f.key);
+            let hint = if f.options.is_empty() { String::new() } else { f.options.join(" / ") };
+            let key = f.key.clone();
+            let edited = lf.edits.contains_key(&f.key);
+            form_col = form_col.push(
+                row![
+                    text(f.label.as_str()).size(13).width(Length::Fixed(170.0)).color(if edited { t.primary } else { t.text }),
+                    text_input(&hint, &value).on_input(move |v| Message::LiveFormEdit(key.clone(), v)).padding([6, 10]).size(13),
+                    btn(text("Copy").size(12)).padding([4, 12]).on_press_maybe((!value.is_empty()).then(|| Message::CopyLiveValue(value.clone()))).style(style::outline),
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        col = col.push(container(form_col).padding(16).style(style::soft_box));
+    }
+    col = col.push(questions_panel(state, mode, &t));
+    scrollable(col.padding(iced::Padding { top: 0.0, right: 14.0, bottom: 0.0, left: 0.0 })).into()
+}
+
+/// The questions of the form: shown, and changed here when the admin leaves the form to the agent.
+fn questions_panel<'a>(state: &'a MainState, mode: crate::license_gate::Mode, t: &style::Tokens) -> Element<'a, Message> {
+    let editable = crate::call_form::form_editable(mode);
+    let mut col = column![].spacing(10);
+    match &state.form_draft {
+        Some(draft) if editable => {
+            col = col.push(
+                row![
+                    text("Questions").size(16).font(bold()).width(Length::Fill),
+                    btn(text("Start from the CRM form").size(13)).padding([6, 14]).on_press(Message::FormEditPreset(true)).style(style::outline),
+                    btn(text("Built-in form").size(13)).padding([6, 14]).on_press(Message::FormEditPreset(false)).style(style::outline),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            );
+            col = col.push(text("Question, type, the choices (comma separated, for choice / multi) and a hint of what it means.").size(12).color(t.muted));
+            for (i, q) in draft.iter().enumerate() {
+                let choices = matches!(q.kind, "choice" | "multi");
+                let mut r = row![
+                    text_input("Question", &q.label).on_input(move |v| Message::FormEditLabel(i, v)).padding([6, 10]).size(13).width(Length::FillPortion(3)),
+                    pick_list(&crate::call_form::KIND_NAMES[..], Some(q.kind), move |k| Message::FormEditKind(i, k)).text_size(13).width(Length::Fixed(110.0)),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+                if choices {
+                    r = r.push(text_input("Choices: a, b, c", &q.options).on_input(move |v| Message::FormEditOptions(i, v)).padding([6, 10]).size(13).width(Length::FillPortion(3)));
+                }
+                r = r.push(text_input("Hint (optional)", &q.hint).on_input(move |v| Message::FormEditHint(i, v)).padding([6, 10]).size(13).width(Length::FillPortion(3)));
+                r = r.push(btn(text("\u{2191}").size(13)).padding([4, 10]).on_press_maybe((i > 0).then_some(Message::FormEditUp(i))).style(style::outline));
+                r = r.push(btn(text("Remove").size(12)).padding([4, 10]).on_press(Message::FormEditRemove(i)).style(style::outline));
+                col = col.push(r);
+            }
+            col = col.push(
+                row![
+                    btn(text("+ Add question").size(13)).padding([6, 14]).on_press(Message::FormEditAdd).style(style::outline),
+                    iced::widget::Space::new().width(Length::Fill),
+                    btn(text("Cancel").size(13)).padding([8, 16]).on_press(Message::FormEditCancel).style(style::outline),
+                    btn(text("Save").size(13)).padding([8, 16]).on_press(Message::FormEditSave).style(style::primary),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        _ => {
+            let form = state.live_form.as_ref().filter(|lf| !lf.in_call).map(|lf| lf.form.clone()).unwrap_or_else(crate::call_form::load_form);
+            let mut head = row![text("Questions").size(16).font(bold()).width(Length::Fill)].spacing(10).align_y(iced::Alignment::Center);
+            if editable {
+                head = head.push(btn(text("Edit questions").size(13)).padding([6, 14]).on_press(Message::FormEditStart).style(style::primary));
+            }
+            col = col.push(head);
+            col = col.push(
+                text(if editable { "Add, remove or change the questions. Start from your CRM's form if you like." } else { "Set by your admin." })
+                    .size(12)
+                    .color(t.muted),
+            );
+            for f in form {
+                let kind = crate::call_form::kind_name(f.kind);
+                let detail = if f.options.is_empty() { kind.to_string() } else { format!("{kind}: {}", f.options.join(", ")) };
+                col = col.push(row![text(f.label).size(13).width(Length::Fixed(200.0)), text(detail).size(12).color(t.muted)].spacing(12));
+            }
+        }
+    }
+    if let Some(n) = &state.form_note {
+        col = col.push(text(n.as_str()).size(12).color(t.warning));
+    }
+    container(col).padding(16).style(style::soft_box).into()
 }
 
 /// Call recording: on/off, and which of the three ways finds where each call starts and ends.

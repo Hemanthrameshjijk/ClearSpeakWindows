@@ -76,26 +76,152 @@ pub fn default_form() -> Vec<Field> {
     ]
 }
 
-/// The form for this PC: the Admin Server's questions (the signed policy's `call_form_fields`), else
-/// `call_form.json` in the app data folder, else [`default_form`]. File format:
-/// `{"fields": [{"key": "...", "label": "...", "type": "text|phone|email|zip|state|choice|multi", "options": [...],
-/// "description": "..."}]}`. A file that does not parse is logged and the default used.
-pub fn load_form() -> Vec<Field> {
-    if let Some(v) = crate::server_link::policy::settings().call_form_fields {
-        match parse_fields(&v) {
-            Some(f) if !f.is_empty() => return f,
-            Some(_) => {}
-            None => crate::log_error!("[form] the Admin Server's call form does not parse: using this PC's form"),
+/// The form for a CRM like the BPO's sales screen: the customer's details, the appointment and the dispositions.
+/// Offered as "Start from the CRM form" in the Call form tab (and on the Admin Server).
+pub fn crm_form() -> Vec<Field> {
+    vec![
+        field("first_name", "First name", Kind::Text, "Customer's first name", &[]),
+        field("last_name", "Last name", Kind::Text, "Customer's last name", &[]),
+        field("primary_phone", "Primary phone", Kind::Phone, "Customer's main contact phone number, digits only", &[]),
+        field("alternate_phone", "Alternate phone", Kind::Phone, "A second phone number the customer gave, if any", &[]),
+        field("address", "Address", Kind::Text, "Service address: house number, street and apartment (no city/state/zip)", &[]),
+        field("city", "City", Kind::Text, "City of the service address", &[]),
+        field("state", "State", Kind::State, "US state of the service address, 2-letter code", &[]),
+        field("zip", "ZIP", Kind::Zip, "5-digit ZIP code of the service address", &[]),
+        field("email", "Email", Kind::Email, "Customer's email address", &[]),
+        field("installation", "Installation date/time", Kind::Text, "Date and time of the installation appointment agreed in the call, if any", &[]),
+        field(
+            "call_disposition",
+            "Call disposition",
+            Kind::Choice,
+            "How the call ended",
+            &["sale", "no_sale", "callback", "not_interested", "existing_customer_support", "transferred", "other"],
+        ),
+        field("sale_disposition", "Sale disposition", Kind::Choice, "Whether a sale was made", &["sold", "not_sold", "pending", "not_applicable"]),
+        field("package", "Package", Kind::Text, "The TV / internet package the customer chose or asked about", &[]),
+        field("account_number", "Account number", Kind::Text, "Customer's account number, if said", &[]),
+        field("notes", "Notes", Kind::Text, "Two or three sentences for the CRM: what the customer wanted, what was offered and agreed, next steps", &[]),
+    ]
+}
+
+fn local_form_path() -> PathBuf {
+    crate::setup::app_data_dir().join("call_form.json")
+}
+
+/// This PC's own questions (`call_form.json` in the app data folder), if any.
+pub fn local_form() -> Option<Vec<Field>> {
+    let path = local_form_path();
+    let s = std::fs::read_to_string(&path).ok()?;
+    match parse_form(&s) {
+        Some(f) if !f.is_empty() => Some(f),
+        _ => {
+            crate::log_error!("[form] {} does not parse: not used", path.display());
+            None
         }
     }
-    let path = crate::setup::app_data_dir().join("call_form.json");
-    let Ok(s) = std::fs::read_to_string(&path) else { return default_form() };
-    match parse_form(&s) {
-        Some(f) if !f.is_empty() => f,
-        _ => {
-            crate::log_error!("[form] {} does not parse: using the built-in form", path.display());
-            default_form()
+}
+
+/// The Admin Server's questions (the signed policy's `call_form_fields`), if any.
+pub fn admin_form() -> Option<Vec<Field>> {
+    let v = crate::server_link::policy::settings().call_form_fields?;
+    match parse_fields(&v) {
+        Some(f) if !f.is_empty() => Some(f),
+        Some(_) => None,
+        None => {
+            crate::log_error!("[form] the Admin Server's call form does not parse: not used");
+            None
         }
+    }
+}
+
+/// The Admin Server's switch for the call form (Agent chooses / On locked / Off locked).
+pub fn admin_mode() -> crate::license_gate::Mode {
+    crate::server_link::policy::current().map(|p| p.rules().call_form).unwrap_or_default()
+}
+
+/// Whose questions are used. "Agent chooses": the agent's own questions (edited in the Call form tab), else the
+/// admin's, else the built-in ones. Locked on or off by the admin: the admin's questions, else this PC's, else the
+/// built-in ones. Pure.
+pub fn pick_form(mode: crate::license_gate::Mode, admin: Option<Vec<Field>>, local: Option<Vec<Field>>) -> Vec<Field> {
+    let (a, b) = if mode == crate::license_gate::Mode::Agent { (local, admin) } else { (admin, local) };
+    a.or(b).unwrap_or_else(default_form)
+}
+
+/// Whether the agent may change the questions in the app: only when the admin leaves the form to the agent. Pure.
+pub fn form_editable(mode: crate::license_gate::Mode) -> bool {
+    mode == crate::license_gate::Mode::Agent
+}
+
+/// The form for this PC (see [`pick_form`]). File format of `call_form.json`:
+/// `{"fields": [{"key": "...", "label": "...", "type": "text|phone|email|zip|state|choice|multi", "options": [...],
+/// "description": "..."}]}`.
+pub fn load_form() -> Vec<Field> {
+    pick_form(admin_mode(), admin_form(), local_form())
+}
+
+/// A question's key made from its label: "Primary phone #" -> "primary_phone"; unique within `taken`. Pure.
+pub fn key_for(label: &str, taken: &[String]) -> String {
+    let mut k = String::new();
+    for c in label.to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            k.push(c);
+        } else if !k.is_empty() && !k.ends_with('_') {
+            k.push('_');
+        }
+    }
+    let k = k.trim_end_matches('_').to_string();
+    let k = if k.is_empty() { "question".to_string() } else { k };
+    let mut out = k.clone();
+    let mut n = 2;
+    while taken.contains(&out) {
+        out = format!("{k}_{n}");
+        n += 1;
+    }
+    out
+}
+
+/// The questions as the agent typed them, made valid: no blank labels, keys from the labels, a choice without
+/// options becomes a text question. Pure.
+pub fn tidy_form(form: &[Field]) -> Vec<Field> {
+    let mut out: Vec<Field> = Vec::new();
+    for f in form {
+        let label = f.label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let taken: Vec<String> = out.iter().map(|o| o.key.clone()).collect();
+        let key = if f.key.trim().is_empty() || taken.contains(&f.key) { key_for(label, &taken) } else { f.key.trim().to_string() };
+        let options: Vec<String> = f.options.iter().map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect();
+        let kind = if matches!(f.kind, Kind::Choice | Kind::Multi) && options.is_empty() { Kind::Text } else { f.kind };
+        out.push(Field { key, label: label.to_string(), kind, options, description: f.description.trim().to_string() });
+    }
+    out
+}
+
+/// Saves the agent's questions as this PC's `call_form.json`.
+pub fn save_local_form(form: &[Field]) -> Result<Vec<Field>, String> {
+    let form = tidy_form(form);
+    if form.is_empty() {
+        return Err("Add at least one question.".into());
+    }
+    let path = local_form_path();
+    let body = serde_json::to_string_pretty(&json!({ "fields": form_value(&form) })).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| format!("could not save {}: {e}", path.display()))?;
+    Ok(form)
+}
+
+/// The type names shown in the questions editor, in order.
+pub const KIND_NAMES: [&str; 7] = ["text", "phone", "email", "zip", "state", "choice", "multi"];
+
+pub fn kind_of(name: &str) -> Kind {
+    match name {
+        "phone" => Kind::Phone,
+        "email" => Kind::Email,
+        "zip" => Kind::Zip,
+        "state" => Kind::State,
+        "choice" => Kind::Choice,
+        "multi" => Kind::Multi,
+        _ => Kind::Text,
     }
 }
 
@@ -109,7 +235,7 @@ pub fn enabled(rule: crate::license_gate::Mode, own: bool) -> bool {
     crate::license_gate::locked_or(rule, own)
 }
 
-fn kind_name(k: Kind) -> &'static str {
+pub fn kind_name(k: Kind) -> &'static str {
     match k {
         Kind::Text => "text",
         Kind::Phone => "phone",
@@ -139,15 +265,7 @@ pub fn parse_fields(list: &Value) -> Option<Vec<Field>> {
         if key.is_empty() {
             return None;
         }
-        let kind = match f.get("type").and_then(Value::as_str).unwrap_or("text") {
-            "phone" => Kind::Phone,
-            "email" => Kind::Email,
-            "zip" => Kind::Zip,
-            "state" => Kind::State,
-            "choice" => Kind::Choice,
-            "multi" => Kind::Multi,
-            _ => Kind::Text,
-        };
+        let kind = kind_of(f.get("type").and_then(Value::as_str).unwrap_or("text"));
         let options: Vec<String> = f.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default();
         if matches!(kind, Kind::Choice | Kind::Multi) && options.is_empty() {
             return None;
@@ -224,6 +342,7 @@ fn has_keyword(t: &str) -> bool {
     const WORDS: &[&str] = &[
         "name", "address", "street", "road", "drive", "avenue", "lane", "zip", "city", "state", "phone", "number", "email",
         "e-mail", "gmail", "dot com", "account", "spell", "under the", "last name", "calling about", "calling for", "calling because",
+        "package", "install", "appointment", "schedule", "plan", "price", "order", "sign up", "deal", "per month", "a month",
     ];
     if WORDS.iter().any(|w| l.contains(w)) {
         return true;
@@ -240,15 +359,17 @@ fn emailish(t: &str) -> bool {
     ["email", "e-mail", "@", "gmail", "yahoo", "hotmail", "dot com"].iter().any(|w| l.contains(w))
 }
 
-/// The part of the call the model reads: the opening (the reason for the call) and the lines around anything that
-/// looks like a form answer (emails: a wider window, they are spelled over several turns), in call order, at most
-/// `cap` characters. Pure.
+/// The part of the call the model reads: the opening (the reason for the call), the close (how it ended) and the
+/// lines around anything that looks like a form answer (emails: a wider window, they are spelled over several
+/// turns), in call order, at most `cap` characters. Pure.
 pub fn focused(lines: &[Line], cap: usize) -> String {
     const OPENING_S: u32 = 75;
+    const CLOSING_S: u32 = 60;
     const WINDOW: usize = 2;
+    let end = lines.iter().map(|l| l.secs).max().unwrap_or(0);
     let mut keep = std::collections::BTreeSet::new();
     for (i, l) in lines.iter().enumerate() {
-        if l.secs <= OPENING_S {
+        if l.secs <= OPENING_S || (end > OPENING_S + CLOSING_S && l.secs + CLOSING_S >= end) {
             keep.insert(i);
         }
         if has_keyword(&l.text) {
@@ -434,12 +555,196 @@ fn digit_runs(s: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// Fields patterns find without a model: phone (not the company's toll-free line or the agent's own direct line;
-/// numbers said after "callback" / "phone number" preferred), email, ZIP (after "zip"), state. Later mentions win:
-/// customers correct themselves. Pure.
+const STREET_END: &[&str] = &[
+    "street", "st", "road", "rd", "drive", "dr", "avenue", "ave", "lane", "ln", "circle", "cir", "court", "ct", "boulevard", "blvd", "way",
+    "place", "pl", "terrace", "trail", "parkway", "pkwy", "highway", "hwy", "loop", "path", "row", "square", "crescent",
+];
+const NOT_CITY: &[&str] = &[
+    "number", "apartment", "apt", "unit", "suite", "in", "is", "its", "it", "s", "and", "the", "at", "of", "from", "to", "on", "my", "your",
+    "address", "city", "not", "yes", "so", "okay", "uh", "um", "that", "zip", "code", "state",
+];
+/// Words that end a name ("my name is Maria and ..."), or are never one ("this is the automated assistant").
+const NOT_A_NAME: &[&str] = &[
+    "assistant", "automated", "representative", "department", "ai", "bot", "agent", "calling", "here", "the", "a", "an", "just", "not",
+    "sorry", "yes", "no", "so", "from", "with", "and", "is", "on", "in", "for", "about", "trying", "going", "having", "looking", "good",
+    "fine", "great", "speaking", "back", "still", "also", "very", "really", "actually", "um", "uh", "okay", "ok", "hi", "hello", "hey",
+    "thanks", "thank", "you", "me", "my", "it", "that", "this", "what", "how", "why", "because", "account", "name", "but", "or", "spell",
+    "spelled", "last", "first", "but", "like", "ma'am", "maam", "sir", "mister", "miss", "mrs", "mr", "ms", "customer", "caller", "who",
+    "was", "were", "be", "been", "do", "does", "did", "have", "has", "had", "can", "could", "would", "will", "should", "please", "now",
+    "today", "again", "right", "well", "oh", "yeah", "yep", "sure", "number", "phone", "address", "email", "regarding", "about",
+];
+const ALT_PHONE: &[&str] = &["alternate", "alternative", "another number", "other number", "second number", "backup", "secondary", "additional number"];
+
+/// Alphanumeric words of `s` with where each starts.
+fn words_at(s: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in s.char_indices() {
+        if c.is_alphanumeric() {
+            start.get_or_insert(i);
+        } else if let Some(a) = start.take() {
+            out.push((a, &s[a..i]));
+        }
+    }
+    if let Some(a) = start {
+        out.push((a, &s[a..]));
+    }
+    out
+}
+
+fn title(w: &str) -> String {
+    let mut c = w.chars();
+    c.next().map(|f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect()).unwrap_or_default()
+}
+
+fn is_state_word(w: &str) -> bool {
+    STATES.iter().any(|(n, _)| n.split(' ').any(|p| p == w))
+}
+
+/// A word that can be part of a person's name: letters only, two or more, not a common word, number or state.
+fn name_word(w: &str) -> bool {
+    w.len() >= 2 && w.chars().all(|c| c.is_alphabetic()) && !NOT_A_NAME.contains(&w) && !number_word(w) && !is_state_word(w)
+}
+
+/// Every state named in `low` (lower case) as (start, end, code); "west virginia" is not also "virginia".
+fn states_in(low: &str) -> Vec<(usize, usize, &'static str)> {
+    let mut names: Vec<&(&str, &str)> = STATES.iter().collect();
+    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+    let mut out: Vec<(usize, usize, &'static str)> = Vec::new();
+    for (name, code) in names {
+        let mut from = 0;
+        while let Some(p) = low[from..].find(name) {
+            let (a, b) = (from + p, from + p + name.len());
+            let ok_a = a == 0 || !low.as_bytes()[a - 1].is_ascii_alphabetic();
+            let ok_b = b == low.len() || !low.as_bytes()[b].is_ascii_alphabetic();
+            if ok_a && ok_b && !out.iter().any(|(x, y, _)| a < *y && b > *x) {
+                out.push((a, b, code));
+            }
+            from = b;
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The name the caller gives ("my name is", "this is" at the start of the call, "under the name"; "first name is",
+/// "last name is" for one part), the last time it is said. (first, last).
+fn said_name(lines: &[Line]) -> (Option<String>, Option<String>) {
+    let (mut first, mut last) = (None, None);
+    for l in lines.iter().filter(|l| l.side == "Caller") {
+        let low = clean(&l.text).to_ascii_lowercase();
+        let w: Vec<&str> = words_at(&low).into_iter().map(|(_, w)| w).collect();
+        for i in 0..w.len() {
+            let at = |n: usize| w.get(i + n).copied().unwrap_or("");
+            let (start, part) = match (w[i], at(1), at(2)) {
+                ("name", "is", _) => (
+                    i + 2,
+                    match i.checked_sub(1).map(|p| w[p]) {
+                        Some("first") => 1,
+                        Some("last") | Some("sur") => 2,
+                        _ => 0,
+                    },
+                ),
+                ("this", "is", _) if l.secs <= 60 => (i + 2, 0),
+                ("under", "the", "name") => (i + 3, 0),
+                _ => continue,
+            };
+            let a = at(start - i);
+            if !name_word(a) {
+                continue;
+            }
+            let b = Some(at(start - i + 1)).filter(|b| name_word(b));
+            match part {
+                1 => first = Some(title(a)),
+                2 => last = Some(title(a)),
+                _ => {
+                    first = Some(title(a));
+                    if let Some(b) = b {
+                        last = Some(title(b));
+                    }
+                }
+            }
+        }
+    }
+    (first, last)
+}
+
+/// The name as spelled letter by letter near the word "name" or "spell" ("m a r i a ... l o p e z" -> ["Maria",
+/// "Lopez"]), the last time it is spelled, and whether that line said "first name" / "last name". Speech recognition
+/// garbles names, spelled letters come through; a stray letter after the name is trimmed to a word said in the call.
+fn spelled_name(lines: &[Line]) -> Option<(Vec<String>, u8)> {
+    let texts: Vec<String> = lines.iter().map(|l| clean(&l.text).to_ascii_lowercase()).collect();
+    let mut vocab: Vec<&str> = texts.iter().flat_map(|t| words_at(t).into_iter().map(|(_, w)| w)).filter(|w| w.len() >= 3 && w.chars().all(char::is_alphabetic)).collect();
+    vocab.sort_unstable();
+    vocab.dedup();
+    let mut found = None;
+    for (i, t) in texts.iter().enumerate() {
+        let prev = if i > 0 { texts[i - 1].as_str() } else { "" };
+        if !(t.contains("name") || t.contains("spell") || prev.contains("name") || prev.contains("spell")) {
+            continue;
+        }
+        let mut runs: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for (_, w) in words_at(t).into_iter().chain([(0, "")]) {
+            if w.chars().count() == 1 && w.chars().all(char::is_alphabetic) {
+                cur.push_str(w);
+                continue;
+            }
+            if cur.chars().count() >= 3 {
+                runs.push(cur.clone());
+            }
+            cur.clear();
+        }
+        let parts: Vec<String> = runs
+            .iter()
+            .map(|r| vocab.iter().filter(|w| r.starts_with(**w)).max_by_key(|w| w.len()).map_or(r.clone(), |w| w.to_string()))
+            .take(2)
+            .map(|p| title(&p))
+            .collect();
+        if !parts.is_empty() && parts.iter().all(|p| p.len() <= 15) {
+            let ctx = format!("{prev} {t}");
+            let part = if ctx.contains("last name") { 2 } else if ctx.contains("first name") { 1 } else { 0 };
+            found = Some((parts, part));
+        }
+    }
+    found
+}
+
+/// The caller's (first, last) name: what they said, with spelled letters winning over the speech recognition's
+/// guess for the part they spell. Pure.
+pub fn caller_name(lines: &[Line]) -> (Option<String>, Option<String>) {
+    let (mut first, mut last) = said_name(lines);
+    if let Some((parts, part)) = spelled_name(lines) {
+        if parts.len() >= 2 {
+            first = Some(parts[0].clone());
+            last = Some(parts[1].clone());
+        } else {
+            let p = parts[0].clone();
+            let initial = |n: &Option<String>| n.as_ref().and_then(|n| n.chars().next()) == p.chars().next();
+            match part {
+                1 => first = Some(p),
+                2 => last = Some(p),
+                _ if initial(&last) => last = Some(p),
+                _ if initial(&first) || first.is_none() => first = Some(p),
+                _ => last = Some(p),
+            }
+        }
+    }
+    (first, last)
+}
+
+/// Fields patterns find without a model, the last mention of each (customers correct themselves):
+/// `phone_number` (not the company's toll-free line or the agent's own direct line; numbers said after "callback" /
+/// "phone number" preferred), `alt_phone` (said after "alternate", "another number", ...), `email`, `zip_code`,
+/// `state`, `city` (before "<state> <zip>"), `street_address` (with the apartment), `account_number` (after
+/// "account number"), and the caller's `caller_name`, `first_name`, `last_name`. Pure.
 pub fn rules(lines: &[Line]) -> Map<String, Value> {
     let mut out = Map::new();
     let norm: String = lines.iter().map(|l| spoken_digits(&clean(&l.text))).collect::<Vec<_>>().join("\n");
+    let low = norm.to_ascii_lowercase();
+    let mut put = |k: &str, v: String| {
+        out.insert(k.to_string(), Value::String(v));
+    };
 
     // email: "x at gmail dot com" -> "x@gmail.com"; the last one said
     let em = norm.replace(" dot ", ".").replace(" at ", "@").replace(" At ", "@");
@@ -454,18 +759,37 @@ pub fn rules(lines: &[Line]) -> Map<String, Value> {
         }
     }
     if let Some(e) = email {
-        out.insert("email".into(), Value::String(e));
+        put("email", e);
     }
 
-    // phone
+    // account number: 6-16 digits within 40 characters after "account number"
+    let mut account: Option<(usize, String)> = None;
+    let mut from = 0;
+    while let Some(p) = low[from..].find("account number") {
+        let a = from + p + "account number".len();
+        let window: String = low[a..].chars().take(60).collect();
+        if let Some((st, d)) = digit_runs(&window).into_iter().find(|(st, d)| *st <= 40 && (6..=16).contains(&d.len())) {
+            account = Some((a + st, d));
+        }
+        from = a;
+    }
+    if let Some((_, d)) = &account {
+        put("account_number", d.clone());
+    }
+
+    // phones
     let mut best: Option<(i32, String)> = None;
-    for (start, d) in digit_runs(&norm) {
+    let mut alt: Option<String> = None;
+    for (start, d) in digit_runs(&low) {
+        if account.as_ref().is_some_and(|(a, _)| *a == start) {
+            continue;
+        }
         let num = match d.len() {
             10 => d.clone(),
             11 if d.starts_with('1') => d[1..].to_string(),
             _ => continue,
         };
-        let before = norm[..start].chars().rev().take(90).collect::<String>().chars().rev().collect::<String>().to_ascii_lowercase();
+        let before = low[..start].chars().rev().take(90).collect::<String>().chars().rev().collect::<String>();
         let mut score = 0;
         if ["800", "833", "844", "855", "866", "877", "888"].contains(&&num[..3]) {
             score -= 5;
@@ -476,71 +800,193 @@ pub fn rules(lines: &[Line]) -> Map<String, Value> {
         if ["callback", "call back", "phone number", "reach you", "contact number", "best number", "number on the account", "telephone"].iter().any(|w| before.contains(w)) {
             score += 2;
         }
-        if best.as_ref().is_none_or(|(s, _)| score >= *s) {
+        if score <= -3 {
+            continue;
+        }
+        let near: String = before.chars().rev().take(50).collect::<String>().chars().rev().collect();
+        if ALT_PHONE.iter().any(|w| near.contains(w)) {
+            alt = Some(num);
+        } else if best.as_ref().is_none_or(|(s, _)| score >= *s) {
             best = Some((score, num));
         }
     }
-    if let Some((s, n)) = best {
-        if s > -3 {
-            out.insert("phone_number".into(), Value::String(n));
-        }
+    let primary = best.map(|(_, n)| n);
+    if let Some(n) = &primary {
+        put("phone_number", n.clone());
+    }
+    if let Some(a) = alt.filter(|a| primary.as_ref() != Some(a)) {
+        put("alt_phone", a);
     }
 
-    // ZIP: five digits within 30 characters after "zip"
-    let low = norm.to_ascii_lowercase();
-    let mut zip = None;
+    // ZIP, state and city: the last of each. A ZIP is five digits after "zip", or right after a state.
+    let mut zips: Vec<(usize, String)> = Vec::new();
     let mut from = 0;
     while let Some(p) = low[from..].find("zip") {
         let a = from + p + 3;
         let window: String = low[a..].chars().take(40).collect();
-        if let Some((_, d)) = digit_runs(&window).into_iter().find(|(st, d)| *st <= 30 && d.len() == 5) {
-            zip = Some(d);
+        if let Some((st, d)) = digit_runs(&window).into_iter().find(|(st, d)| *st <= 30 && d.len() == 5) {
+            zips.push((a + st, d));
         }
         from = a;
     }
-    if zip.is_none() {
-        // "<City>, <State> 12345"
-        for (name, _) in STATES {
-            let mut from = 0;
-            while let Some(p) = low[from..].find(name) {
-                let a = from + p + name.len();
-                let window: String = low[a..].chars().take(8).collect();
-                if let Some((_, d)) = digit_runs(&window).into_iter().find(|(st, d)| *st <= 2 && d.len() == 5) {
-                    zip = Some(d);
-                }
-                from = a;
+    let mut state = None;
+    let mut city = None;
+    for (a, b, code) in states_in(&low) {
+        state = Some(code);
+        let window: String = low[b..].chars().take(8).collect();
+        let zip_after = digit_runs(&window).into_iter().find(|(st, d)| *st <= 2 && d.len() == 5);
+        let line_before = low[..a].rsplit('\n').next().unwrap_or("");
+        if let Some((st, d)) = &zip_after {
+            zips.push((b + st, d.clone()));
+        }
+        if zip_after.is_some() || line_before.trim_end().ends_with(',') {
+            let mut w: Vec<&str> = words_at(line_before).into_iter().map(|(_, w)| w).collect();
+            w = w.split_off(w.len().saturating_sub(2));
+            while w.first().is_some_and(|x| NOT_CITY.contains(x) || STREET_END.contains(x) || x.chars().any(|c| c.is_ascii_digit())) {
+                w.remove(0);
+            }
+            // Without a ZIP after the state, "<city>, <state>" only when the words are not everyday ones ("no, sorry, Florida").
+            let plain = |x: &&str| zip_after.is_none() && NOT_A_NAME.contains(x);
+            if !w.is_empty() && w.iter().all(|x| x.chars().all(char::is_alphabetic) && !NOT_CITY.contains(x) && !STREET_END.contains(x) && !plain(x)) {
+                city = Some(w.iter().map(|x| title(x)).collect::<Vec<_>>().join(" "));
             }
         }
     }
-    if let Some(z) = zip {
-        out.insert("zip_code".into(), Value::String(z));
+    if let Some((_, z)) = zips.into_iter().max() {
+        put("zip_code", z);
+    }
+    if let Some(s) = state {
+        put("state", s.to_string());
+    }
+    if let Some(c) = city {
+        put("city", c);
     }
 
-    // state: the first state named (longest names first: "west virginia" before "virginia")
-    let mut names: Vec<&(&str, &str)> = STATES.iter().collect();
-    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
-    if let Some((_, code)) = names.into_iter().find(|(n, _)| contains_word(&low, n)) {
-        out.insert("state".into(), Value::String((*code).to_string()));
+    // street: "<1-6 digits> <1-3 words> <street|road|...>", then "apartment 22" if said
+    let w = words_at(&low);
+    let mut street = None;
+    for i in 0..w.len() {
+        let n = w[i].1;
+        if !(1..=6).contains(&n.len()) || !n.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        for k in 1..=3 {
+            let Some((_, end)) = w.get(i + 1 + k) else { break };
+            let mid = &w[i + 1..i + 1 + k];
+            if !mid.iter().all(|(_, m)| m.chars().all(char::is_alphabetic) && !NOT_CITY.contains(m) && !STREET_END.contains(m)) {
+                break;
+            }
+            if STREET_END.contains(end) {
+                let mut s = n.to_string();
+                for (_, m) in mid.iter().chain(std::iter::once(&w[i + 1 + k])) {
+                    s.push(' ');
+                    s.push_str(&title(m));
+                }
+                let after = &w[i + 2 + k..(i + 5 + k).min(w.len())];
+                if let Some(j) = after.iter().position(|(_, x)| matches!(*x, "apartment" | "apt" | "unit" | "suite" | "number")) {
+                    if let Some((_, u)) = after.get(j + 1).or_else(|| w.get(i + 2 + k + j + 1)) {
+                        if u.chars().next().is_some_and(|c| c.is_ascii_digit()) && u.len() <= 6 {
+                            s.push_str(&format!(" Apt {}", u.to_ascii_uppercase()));
+                        }
+                    }
+                }
+                street = Some(s);
+                break;
+            }
+        }
+    }
+    if let Some(s) = street {
+        put("street_address", s);
+    }
+
+    // the caller's name
+    let (first, last) = caller_name(lines);
+    let full: Vec<String> = [first.clone(), last.clone()].into_iter().flatten().collect();
+    if !full.is_empty() {
+        put("caller_name", full.join(" "));
+    }
+    if let Some(f) = first {
+        put("first_name", f);
+    }
+    if let Some(l) = last {
+        put("last_name", l);
     }
     out
 }
 
-/// What the patterns found, under this form's keys: the phone to the form's first phone question, and so on for
-/// email, ZIP and state, whatever the admin named them. Pure.
+/// Which of the patterns' values answers this question: by its type (phone, email, ZIP, state) and, for text
+/// questions, by the words of its key and label ("First name", "Alternate phone", "City", "Account number", ...).
+/// None for questions the patterns cannot answer (choices, the reason for the call, the account holder). Pure.
+pub fn rule_key(f: &Field) -> Option<&'static str> {
+    let words = format!("{} {}", f.key.replace(['_', '-'], " "), f.label).to_ascii_lowercase();
+    let has = |w: &str| contains_word(&words, w);
+    let alt = || ["alt", "alternate", "alternative", "secondary", "other", "second", "backup", "additional"].iter().any(|w| has(w));
+    match f.kind {
+        Kind::Phone => return Some(if alt() { "alt_phone" } else { "phone_number" }),
+        Kind::Email => return Some("email"),
+        Kind::Zip => return Some("zip_code"),
+        Kind::State => return Some("state"),
+        Kind::Choice | Kind::Multi => return None,
+        Kind::Text => {}
+    }
+    if has("email") || has("agent") || has("holder") || has("rep") {
+        return None;
+    }
+    if has("first name") || has("firstname") || has("given name") {
+        return Some("first_name");
+    }
+    if has("last name") || has("lastname") || has("surname") || has("family name") {
+        return Some("last_name");
+    }
+    if has("name") {
+        return (!(has("account") || has("business") || has("company"))).then_some("caller_name");
+    }
+    if has("account") && (has("number") || has("no") || has("id")) {
+        return Some("account_number");
+    }
+    if has("city") || has("town") {
+        return Some("city");
+    }
+    if has("street") || has("address") {
+        return Some("street_address");
+    }
+    if has("zip") || has("postal") {
+        return Some("zip_code");
+    }
+    if has("state") {
+        return Some("state");
+    }
+    if has("phone") || has("callback") || has("telephone") || has("mobile") {
+        return Some(if alt() { "alt_phone" } else { "phone_number" });
+    }
+    None
+}
+
+/// What the patterns found, under this form's keys (see [`rule_key`]); each value goes to the first question that
+/// asks for it. Pure.
 pub fn found_for(form: &[Field], found: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
-    for (k, kind) in [("phone_number", Kind::Phone), ("email", Kind::Email), ("zip_code", Kind::Zip), ("state", Kind::State)] {
-        if let (Some(v), Some(f)) = (found.get(k), form.iter().find(|f| f.kind == kind)) {
-            out.insert(f.key.clone(), v.clone());
+    let mut used = Vec::new();
+    for f in form {
+        if let Some(k) = rule_key(f) {
+            if let Some(v) = found.get(k).filter(|_| !used.contains(&k)) {
+                out.insert(f.key.clone(), v.clone());
+                used.push(k);
+            }
         }
     }
     out
 }
 
-/// During a call: (label, value) of what the patterns have heard so far, in the form's order. Light enough to run
-/// every second on an i3 (no model). Pure.
+/// During a call: what the patterns have heard so far, by the form's keys. Light enough to run every second on an
+/// i3 (no model). Pure.
+pub fn live_values(form: &[Field], lines: &[Line]) -> Map<String, Value> {
+    found_for(form, &rules(lines))
+}
+
+/// During a call: (label, value) of what the patterns have heard so far, in the form's order. Pure.
 pub fn live(form: &[Field], lines: &[Line]) -> Vec<(String, String)> {
-    let found = found_for(form, &rules(lines));
+    let found = live_values(form, lines);
     form.iter().filter_map(|f| found.get(&f.key).and_then(Value::as_str).map(|v| (f.label.clone(), v.to_string()))).collect()
 }
 
@@ -749,7 +1195,7 @@ use std::time::{Duration, Instant};
 /// Stop the model after this long without work, to give its memory back.
 const IDLE_STOP: Duration = Duration::from_secs(120);
 /// Characters of transcript the model reads (the bench's focused cut).
-const FOCUSED_CHARS: usize = 3600;
+const FOCUSED_CHARS: usize = 5000;
 
 struct Server {
     child: std::process::Child,
@@ -1016,8 +1462,10 @@ fn fill(stem: &Path, in_call: &AtomicBool, server: &Mutex<Option<Server>>) -> Re
             return Ok(());
         }
     };
+    // The model answers only what the patterns did not find: fewer words to write, sooner done.
+    let ask: Vec<Field> = form.iter().filter(|f| !found.contains_key(&f.key)).cloned().collect();
     let text = focused(&lines, FOCUSED_CHARS);
-    let body = request_body(&form, &text).to_string();
+    let body = request_body(&ask, &text).to_string();
     let answer = http(port, "POST", "/v1/chat/completions", Some(&body), Duration::from_secs(600));
     if in_call.load(Relaxed) {
         return Err(Retry);
@@ -1204,11 +1652,11 @@ mod tests {
 
     #[test]
     fn spoken_numbers_become_digits_and_nothing_else_changes() {
-        assert_eq!(spoken_digits("five zero zero five two"), "50052");
-        assert_eq!(spoken_digits("it's ninety nine sixty one ginger ridge"), "it's 9961 ginger ridge");
+        assert_eq!(spoken_digits("five zero zero nine nine"), "50099");
+        assert_eq!(spoken_digits("it's forty one twenty maple circle"), "it's 4120 maple circle");
         assert_eq!(spoken_digits("double five one"), "551");
         assert_eq!(spoken_digits("one hundred"), "100");
-        assert_eq!(spoken_digits("BeverlyMullings23@Gmail.com and (347) 420-5669"), "BeverlyMullings23@Gmail.com and (347) 420-5669");
+        assert_eq!(spoken_digits("MariaLopez77@Example.com and (555) 010-4477"), "MariaLopez77@Example.com and (555) 010-4477");
         assert_eq!(spoken_digits("I have one question"), "I have one question", "a single number word stays a word");
     }
 
@@ -1221,25 +1669,25 @@ mod tests {
     #[test]
     fn patterns_find_the_customer_number_not_the_agents_line() {
         let lines = [
-            l("Agent", 300, "Your best callback number gonna be (563) 513-4659. That's correct?"),
+            l("Agent", 300, "Your best callback number gonna be (555) 019-2347. That's correct?"),
             l("Caller", 305, "Correct."),
-            l("Agent", 320, "You can note down my direct line number. It's gonna be (866) 995-8941."),
+            l("Agent", 320, "You can note down my direct line number. It's gonna be (866) 555-0100."),
         ];
         let r = rules(&lines);
-        assert_eq!(r.get("phone_number").and_then(Value::as_str), Some("5635134659"));
+        assert_eq!(r.get("phone_number").and_then(Value::as_str), Some("5550192347"));
     }
 
     #[test]
     fn patterns_find_email_zip_and_state() {
         let lines = [
-            l("Caller", 20, "My address is 5618 Avenue H, Brooklyn, New York 11234."),
-            l("Agent", 600, "Sharing it over the email address, which is BeverlyMullings23@Gmail.com. Yes."),
-            l("Caller", 700, "and the zip code is five zero zero five two"),
+            l("Caller", 20, "My address is 88 Elm Street, Springfield, Illinois 62704."),
+            l("Agent", 600, "Sharing it over the email address, which is MariaLopez77@Example.com. Yes."),
+            l("Caller", 700, "and the zip code is five zero zero nine nine"),
         ];
         let r = rules(&lines);
-        assert_eq!(r.get("email").and_then(Value::as_str), Some("beverlymullings23@gmail.com"));
-        assert_eq!(r.get("zip_code").and_then(Value::as_str), Some("50052"), "the later, corrected zip wins");
-        assert_eq!(r.get("state").and_then(Value::as_str), Some("NY"));
+        assert_eq!(r.get("email").and_then(Value::as_str), Some("marialopez77@example.com"));
+        assert_eq!(r.get("zip_code").and_then(Value::as_str), Some("50099"), "the later, corrected zip wins");
+        assert_eq!(r.get("state").and_then(Value::as_str), Some("IL"));
     }
 
     #[test]
@@ -1257,10 +1705,10 @@ mod tests {
             lines.push(l("Agent", 100 + i * 10, "Let me check that for you."));
         }
         lines.push(l("Agent", 700, "What's the zip code?"));
-        lines.push(l("Caller", 705, "52001"));
+        lines.push(l("Caller", 705, "52099"));
         let f = focused(&lines, 3600);
         assert!(f.starts_with("Agent: Thank you for calling."));
-        assert!(f.contains("Caller: 52001"));
+        assert!(f.contains("Caller: 52099"));
         assert!(f.contains("..."), "a gap where lines were left out");
         assert!(!f.contains("Let me check that for you.\nAgent: Let me check"), "the filler middle is not sent");
         assert!(focused(&lines, 60).len() <= 60);
@@ -1269,22 +1717,22 @@ mod tests {
     #[test]
     fn finish_drops_the_caller_as_account_holder_and_the_agents_name() {
         let form = default_form();
-        let lines = [l("Agent", 1, "Thank you for calling, you're speaking with Kurt. How can I help?")];
+        let lines = [l("Agent", 1, "Thank you for calling, you're speaking with Theo. How can I help?")];
         let model = serde_json::from_value::<Map<String, Value>>(json!({
-            "caller_name": "Kurt", "account_holder_name": "Brenda Gann", "state": "Arkansas",
-            "call_reason": "not_an_option", "services": ["tv", "radio"], "email": "brendagann0917@gmail.com"
+            "caller_name": "Theo", "account_holder_name": "Rosa Fielding", "state": "Arkansas",
+            "call_reason": "not_an_option", "services": ["tv", "radio"], "email": "rosafielding0917@example.com"
         })).unwrap();
-        let found = serde_json::from_value::<Map<String, Value>>(json!({"email": "0917@gmail.com", "zip_code": "72936"})).unwrap();
+        let found = serde_json::from_value::<Map<String, Value>>(json!({"email": "0917@example.com", "zip_code": "72999"})).unwrap();
         let f = finish(&form, &model, &found, &lines);
         assert_eq!(f["caller_name"], Value::Null, "the agent's own name");
-        assert_eq!(f["account_holder_name"], json!("Brenda Gann"));
+        assert_eq!(f["account_holder_name"], json!("Rosa Fielding"));
         assert_eq!(f["state"], json!("AR"));
         assert_eq!(f["call_reason"], Value::Null, "not one of the choices");
         assert_eq!(f["services"], json!(["tv"]));
-        assert_eq!(f["email"], json!("brendagann0917@gmail.com"), "the model's full email beats the pattern's fragment");
-        assert_eq!(f["zip_code"], json!("72936"));
+        assert_eq!(f["email"], json!("rosafielding0917@example.com"), "the model's full email beats the pattern's fragment");
+        assert_eq!(f["zip_code"], json!("72999"));
 
-        let model = serde_json::from_value::<Map<String, Value>>(json!({"caller_name": "Charles Kane", "account_holder_name": "Charles"})).unwrap();
+        let model = serde_json::from_value::<Map<String, Value>>(json!({"caller_name": "Daniel Brooks", "account_holder_name": "Daniel"})).unwrap();
         assert_eq!(finish(&form, &model, &Map::new(), &[])["account_holder_name"], Value::Null, "just the caller again");
     }
 
@@ -1326,19 +1774,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clearspeak-form-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join("x_call.form.json");
-        std::fs::write(&p, r#"{"status":"done","reviewed":false,"fields":{"caller_name":"Charls","services":["tv"]}}"#).unwrap();
+        std::fs::write(&p, r#"{"status":"done","reviewed":false,"fields":{"caller_name":"Danial","services":["tv"]}}"#).unwrap();
         let form = default_form();
         let mut s = read_shown(&p, &form).unwrap();
         assert_eq!(status_of(&p).as_deref(), Some("done"));
-        s.rows.iter_mut().find(|r| r.0 == "caller_name").unwrap().2 = "Charles".into();
+        s.rows.iter_mut().find(|r| r.0 == "caller_name").unwrap().2 = "Daniel".into();
         s.rows.iter_mut().find(|r| r.0 == "services").unwrap().2 = "tv, internet".into();
         save_shown(&s, &form).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        assert_eq!(v["fields"]["caller_name"], json!("Charles"));
+        assert_eq!(v["fields"]["caller_name"], json!("Daniel"));
         assert_eq!(v["fields"]["services"], json!(["tv", "internet"]));
-        assert_eq!(v["fields_before_review"]["caller_name"], json!("Charls"));
+        assert_eq!(v["fields_before_review"]["caller_name"], json!("Danial"));
         assert_eq!(status_of(&p).as_deref(), Some("reviewed"));
-        assert!(copy_text(&read_shown(&p, &form).unwrap()).contains("Caller name: Charles"));
+        assert!(copy_text(&read_shown(&p, &form).unwrap()).contains("Caller name: Daniel"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1351,11 +1799,11 @@ mod tests {
             {"key": "why", "label": "Reason", "type": "choice", "options": ["billing", "other"]}
         ]))
         .unwrap();
-        let lines = vec![l("Caller", 5, "my callback number is five six three five one three four six five nine and the zip is 52001")];
+        let lines = vec![l("Caller", 5, "my callback number is five five five zero one nine two three four seven and the zip is 52099")];
         let live = live(&form, &lines);
-        assert_eq!(live, vec![("Callback number".to_string(), "5635134659".to_string()), ("Postcode".to_string(), "52001".to_string())]);
+        assert_eq!(live, vec![("Callback number".to_string(), "5550192347".to_string()), ("Postcode".to_string(), "52099".to_string())]);
         let done = finish(&form, &Map::new(), &found_for(&form, &rules(&lines)), &lines);
-        assert_eq!((done["cb"].as_str(), done["pin"].as_str(), &done["why"]), (Some("5635134659"), Some("52001"), &Value::Null));
+        assert_eq!((done["cb"].as_str(), done["pin"].as_str(), &done["why"]), (Some("5550192347"), Some("52099"), &Value::Null));
         assert!(parse_fields(&json!([{"key": "x", "type": "choice"}])).is_none(), "a choice needs options");
     }
 
@@ -1407,5 +1855,146 @@ mod tests {
         assert_eq!(all[2].label, "Why exactly", "an asked question with the form's key replaces it");
         let body = request_body(&all, "Agent: hi");
         assert_eq!(body["response_format"]["json_schema"]["schema"]["properties"]["ask_claim"]["enum"], json!(["yes", "no"]));
+    }
+
+    #[test]
+    fn the_name_fills_as_soon_as_it_is_said_and_spelling_wins() {
+        let mut lines = vec![l("Agent", 1, "Thank you for calling, my name is Sam."), l("Caller", 4, "Hi, my name is Maria Lopezvana.")];
+        let r = rules(&lines);
+        assert_eq!(r.get("first_name").and_then(Value::as_str), Some("Maria"), "filled from the first line that says it");
+        assert_eq!(r.get("last_name").and_then(Value::as_str), Some("Lopezvana"));
+        lines.push(l("Agent", 40, "Can you spell the last name for me?"));
+        lines.push(l("Caller", 45, "L as in Lima, o, p, e, z."));
+        let r = rules(&lines);
+        assert_eq!(r.get("caller_name").and_then(Value::as_str), Some("Maria Lopez"), "the spelled letters beat the garbled guess");
+        assert_eq!(r.get("last_name").and_then(Value::as_str), Some("Lopez"));
+        let agent_only = [l("Agent", 1, "My name is Sam, how can I help?")];
+        assert!(rules(&agent_only).get("first_name").is_none(), "never the agent's own name");
+        let not_a_name = [l("Caller", 3, "Hi, this is about my bill.")];
+        assert!(rules(&not_a_name).get("first_name").is_none());
+    }
+
+    #[test]
+    fn address_city_state_and_zip_take_the_last_mention() {
+        let lines = [
+            l("Caller", 60, "It's 4120 Maple Circle, apartment 22, Winter Park, Florida 32789."),
+            l("Agent", 90, "And that's in Georgia?"),
+            l("Caller", 95, "No, sorry, Florida."),
+            l("Caller", 200, "Oh wait, the zip is three two seven nine two."),
+        ];
+        let r = rules(&lines);
+        assert_eq!(r.get("street_address").and_then(Value::as_str), Some("4120 Maple Circle Apt 22"));
+        assert_eq!(r.get("city").and_then(Value::as_str), Some("Winter Park"));
+        assert_eq!(r.get("state").and_then(Value::as_str), Some("FL"), "the correction, not the first state named");
+        assert_eq!(r.get("zip_code").and_then(Value::as_str), Some("32792"), "the corrected zip");
+    }
+
+    #[test]
+    fn a_second_phone_and_the_account_number() {
+        let lines = [
+            l("Caller", 30, "My phone number is 555 019 2347."),
+            l("Caller", 50, "An alternate number is 555 010 4477."),
+            l("Caller", 70, "The account number is 8 4 7 7 1 2 3 4 5 6."),
+        ];
+        let r = rules(&lines);
+        assert_eq!(r.get("phone_number").and_then(Value::as_str), Some("5550192347"));
+        assert_eq!(r.get("alt_phone").and_then(Value::as_str), Some("5550104477"));
+        assert_eq!(r.get("account_number").and_then(Value::as_str), Some("8477123456"), "not taken for a phone");
+    }
+
+    #[test]
+    fn the_crm_form_gets_every_detail_the_patterns_heard() {
+        let lines = [
+            l("Caller", 5, "Hi, this is Maria Lopez."),
+            l("Caller", 30, "My phone number is 555 019 2347, alternate number 555 010 4477."),
+            l("Caller", 60, "It's 4120 Maple Circle, Winter Park, Florida 32789."),
+            l("Caller", 90, "Email is m lopez at example dot com."),
+        ];
+        let form = crm_form();
+        let v = live_values(&form, &lines);
+        let get = |k: &str| v.get(k).and_then(Value::as_str);
+        assert_eq!((get("first_name"), get("last_name")), (Some("Maria"), Some("Lopez")));
+        assert_eq!((get("primary_phone"), get("alternate_phone")), (Some("5550192347"), Some("5550104477")));
+        assert_eq!((get("address"), get("city"), get("state"), get("zip")), (Some("4120 Maple Circle"), Some("Winter Park"), Some("FL"), Some("32789")));
+        assert_eq!(get("email"), Some("lopez@example.com"));
+        assert!(get("package").is_none() && get("notes").is_none() && get("call_disposition").is_none(), "left to the model after the call");
+    }
+
+    #[test]
+    fn questions_are_matched_by_their_words() {
+        let q = |label: &str, kind: Kind| rule_key(&field(&key_for(label, &[]), label, kind, "", &[]));
+        assert_eq!(q("Customer name", Kind::Text), Some("caller_name"));
+        assert_eq!(q("Account holder name", Kind::Text), None);
+        assert_eq!(q("Surname", Kind::Text), Some("last_name"));
+        assert_eq!(q("Backup phone", Kind::Phone), Some("alt_phone"));
+        assert_eq!(q("Mobile", Kind::Text), Some("phone_number"));
+        assert_eq!(q("Service address", Kind::Text), Some("street_address"));
+        assert_eq!(q("Email address", Kind::Text), None, "an email asked as text is left to the model");
+        assert_eq!(q("Installation date/time", Kind::Text), None);
+    }
+
+    #[test]
+    fn whose_questions_are_used_and_who_may_change_them() {
+        use crate::license_gate::Mode;
+        let admin = Some(vec![field("a", "Admin's", Kind::Text, "", &[])]);
+        let mine = Some(vec![field("m", "Mine", Kind::Text, "", &[])]);
+        assert_eq!(pick_form(Mode::Agent, admin.clone(), mine.clone())[0].key, "m", "the agent chooses: their own questions");
+        assert_eq!(pick_form(Mode::Agent, admin.clone(), None)[0].key, "a");
+        assert_eq!(pick_form(Mode::On, admin.clone(), mine.clone())[0].key, "a", "locked: the admin's");
+        assert_eq!(pick_form(Mode::On, None, mine)[0].key, "m");
+        assert_eq!(pick_form(Mode::Off, None, None), default_form());
+        assert!(form_editable(Mode::Agent) && !form_editable(Mode::On) && !form_editable(Mode::Off));
+    }
+
+    #[test]
+    fn typed_questions_are_made_valid() {
+        let typed = vec![
+            field("", "Primary phone #", Kind::Phone, "", &[]),
+            field("", "  ", Kind::Text, "", &[]),
+            field("", "Plan", Kind::Choice, "", &[" ", ""]),
+            field("", "Primary phone", Kind::Text, " hint ", &[]),
+        ];
+        let f = tidy_form(&typed);
+        assert_eq!(f.iter().map(|x| x.key.as_str()).collect::<Vec<_>>(), vec!["primary_phone", "plan", "primary_phone_2"]);
+        assert_eq!(f[1].kind, Kind::Text, "a choice with no options is a text question");
+        assert_eq!(f[2].description, "hint");
+        assert_eq!(parse_fields(&form_value(&crm_form())).unwrap(), crm_form());
+    }
+
+    #[test]
+    fn the_model_hears_the_end_of_the_call() {
+        let mut lines = vec![l("Caller", 5, "I want to change my plan.")];
+        for i in 0..80 {
+            lines.push(l("Agent", 100 + i * 10, "Let me check that for you."));
+        }
+        lines.push(l("Agent", 990, "You're all set, thanks for calling."));
+        assert!(focused(&lines, 5000).contains("You're all set"), "how the call ended (the disposition)");
+    }
+}
+
+#[cfg(test)]
+mod sample {
+    /// Prints what the patterns find in a local transcript (`m:ss|C|text` lines, C = caller). Run by hand:
+    /// `CALL_FORM_SAMPLE=<file> cargo test --lib call_form::sample -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_rules_for_a_local_transcript() {
+        let Ok(p) = std::env::var("CALL_FORM_SAMPLE") else { return };
+        let lines: Vec<super::Line> = std::fs::read_to_string(p)
+            .unwrap()
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.splitn(3, '|');
+                let (t, side, text) = (it.next()?, it.next()?, it.next()?);
+                let (m, s) = t.split_once(':')?;
+                Some(super::Line { side: if side == "C" { "Caller".into() } else { "Agent".into() }, secs: m.parse::<u32>().ok()? * 60 + s.parse::<u32>().ok()?, text: text.into() })
+            })
+            .collect();
+        let form = super::crm_form();
+        let found = super::live_values(&form, &lines);
+        for f in &form {
+            let v = found.get(&f.key).and_then(|v| v.as_str()).unwrap_or("(after the call)");
+            println!("{:<24} {v}", f.label);
+        }
     }
 }
