@@ -139,6 +139,8 @@ struct MainState {
     /// result line of Save / Copy.
     call_form: Option<crate::call_form::Shown>,
     call_form_note: Option<String>,
+    /// During a recorded call: what the patterns have heard so far (phone, email, ZIP, state), shown live.
+    live_form: Option<LiveForm>,
     cpu_percent: Option<f32>,
     /// Problems to show as a banner (every tab and the collapsed bar); `logged_alerts` remembers which keys were
     /// already written to the log so each problem is logged once when it appears and once when it clears.
@@ -245,6 +247,7 @@ impl MainState {
             recording_note: None,
             call_form: None,
             call_form_note: None,
+            live_form: None,
             cpu_percent: None,
             alerts: Vec::new(),
             logged_alerts: Vec::new(),
@@ -507,6 +510,10 @@ pub enum Message {
     CallFormEdit(usize, String),
     SaveCallForm,
     CopyCallForm,
+    /// Copy one live call form value (during the call).
+    CopyLiveValue(String),
+    /// Fill (or fill again) the form of this recording (its WAV path).
+    FillCallForm(std::path::PathBuf),
     CloseCallForm,
     ToggleCallForm(bool),
     ToggleDarkTheme(bool),
@@ -946,6 +953,10 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
         }
         return iced::Task::none();
     }
+    if let Message::CopyLiveValue(v) = &message {
+        crate::log_info!("[action] copy a live call form value");
+        return iced::clipboard::write(v.clone());
+    }
     if matches!(message, Message::CopyCallForm) {
         if let Screen::Main(state) = screen {
             if let Some(f) = &state.call_form {
@@ -1110,6 +1121,47 @@ fn feature_forced(state: &MainState) -> crate::license_gate::Allowed {
 }
 
 /// True when `message` would switch off something the admin's policy keeps on. Such clicks are ignored.
+/// The live call form of the call being recorded.
+pub(crate) struct LiveForm {
+    /// The transcript's line count when the call started: only lines after it are this call's.
+    from: usize,
+    form: Vec<crate::call_form::Field>,
+    pub(crate) rows: Vec<(String, String)>,
+    read_at: std::time::Instant,
+}
+
+/// Once a second during a recorded call: the patterns over this call's lines so far. Nothing between calls.
+fn update_live_form(state: &mut MainState) {
+    let on = crate::call_form::enabled(state.handles.server().rules.call_form, state.settings.call_form_on);
+    if !on || state.handles.recording().is_none() {
+        state.live_form = None;
+        return;
+    }
+    let lf = state.live_form.get_or_insert_with(|| LiveForm {
+        from: state.handles.transcript.since(usize::MAX).0,
+        form: crate::call_form::load_form(),
+        rows: Vec::new(),
+        read_at: std::time::Instant::now() - Duration::from_secs(5),
+    });
+    if lf.read_at.elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    lf.read_at = std::time::Instant::now();
+    let (total, lines, _) = state.handles.transcript.since(lf.from);
+    if total < lf.from {
+        lf.from = 0; // the transcript was cleared
+    }
+    let lines: Vec<crate::call_form::Line> = lines
+        .into_iter()
+        .map(|l| crate::call_form::Line {
+            side: if l.side == asr_onnx::pipeline::Side::Caller { "Caller".into() } else { "Agent".into() },
+            secs: l.at_secs,
+            text: l.text,
+        })
+        .collect();
+    lf.rows = crate::call_form::live(&lf.form, &lines);
+}
+
 fn blocked_by_policy(state: &MainState, message: &Message) -> bool {
     let f = feature_forced(state);
     let rules = state.handles.server().rules;
@@ -1117,6 +1169,7 @@ fn blocked_by_policy(state: &MainState, message: &Message) -> bool {
         // Locked on or off by the admin: the agent's switch does nothing (it is greyed out anyway).
         Message::ToggleTranscript(_) => rules.transcript != crate::license_gate::Mode::Agent,
         Message::ToggleRecordCalls(_) => rules.record != crate::license_gate::Mode::Agent,
+        Message::ToggleCallForm(_) => rules.call_form != crate::license_gate::Mode::Agent,
         // The speaker side and the recording choices the admin sets.
         Message::ToggleCallAudio(_) => rules.call_audio != crate::license_gate::Mode::Agent,
         // Picking a source switches call audio on: not while the admin keeps it off.
@@ -1163,7 +1216,11 @@ fn update_main(state: &mut MainState, message: Message) {
             // The Call recording tab's list: re-read every 3 s while it is shown (a small folder listing).
             if state.tab == Tab::Recording && !state.settings.compact_mode && state.recordings_read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
                 state.recordings_read_at = Some(std::time::Instant::now());
-                state.recent_recordings = crate::transcript_files::recent_recordings(&crate::setup::app_data_dir().join("transcripts"), 8);
+                state.recent_recordings = crate::transcript_files::recent_recordings(&crate::setup::app_data_dir().join("transcripts"), 20);
+            }
+            update_live_form(state);
+            if let Some(w) = crate::call_form::worker_if_started() {
+                w.set_in_call(state.handles.recording().is_some());
             }
             poll_voice_test(&mut state.voice_test);
             poll_voice_test(&mut state.my_voice);
@@ -1421,7 +1478,19 @@ fn update_main(state: &mut MainState, message: Message) {
                 });
             }
         }
-        Message::CopyCallForm => {} // handled in `update` (needs the clipboard task)
+        Message::CopyCallForm | Message::CopyLiveValue(_) => {} // handled in `update` (needs the clipboard task)
+        Message::FillCallForm(wav) => {
+            if crate::call_form::enabled(state.handles.server().rules.call_form, state.settings.call_form_on) {
+                crate::log_info!("[action] fill a call form");
+                let stem = wav.with_extension("");
+                crate::call_form::worker().queue(&stem);
+                state.call_form = None;
+                state.call_form_note = Some("Filling the form: it is ready in about 1-3 minutes (it waits while you are on a call).".to_string());
+                state.recordings_read_at = None;
+            } else {
+                state.call_form_note = Some("Filling the call form is switched off.".to_string());
+            }
+        }
         Message::CloseCallForm => {
             state.call_form = None;
             state.call_form_note = None;
@@ -1843,6 +1912,7 @@ fn update_main(state: &mut MainState, message: Message) {
         }
         Message::SelectPhysicalMic(device) => {
             state.settings.physical_mic_device_id = Some(device.id.clone());
+            state.settings.physical_mic_name = Some(device.label.clone());
             persist(&state.settings);
             let seq = state.device_switch_seqs.physical_mic.clone();
             let this_seq = next_seq(&seq);
@@ -1890,6 +1960,7 @@ fn update_main(state: &mut MainState, message: Message) {
             crate::log_info!("[action] use Windows default microphone and speakers");
             state.devices = state.handles.device_switcher.enumerate_devices();
             state.settings.physical_mic_device_id = None;
+            state.settings.physical_mic_name = None;
             state.settings.real_speaker_output_device_id = None;
             persist(&state.settings);
             state.warnings.retain(|w| !w.contains("real speaker/headphone output device"));
@@ -2136,6 +2207,7 @@ fn reset_to_defaults(state: &mut MainState) {
     fresh.virtual_speaker_source_id = keep.virtual_speaker_source_id;
     fresh.call_audio_on = keep.call_audio_on;
     fresh.physical_mic_device_id = keep.physical_mic_device_id;
+    fresh.physical_mic_name = keep.physical_mic_name;
     fresh.monitor_device_id = keep.monitor_device_id;
     fresh.real_speaker_output_device_id = keep.real_speaker_output_device_id;
     fresh.setup_acknowledged = keep.setup_acknowledged;

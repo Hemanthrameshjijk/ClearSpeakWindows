@@ -4,6 +4,7 @@
 
 pub mod diarize;
 pub mod features;
+pub mod joiner;
 pub mod model;
 pub mod pipeline;
 pub mod segmenter;

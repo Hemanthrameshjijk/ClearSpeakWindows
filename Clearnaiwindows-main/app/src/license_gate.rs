@@ -54,6 +54,8 @@ pub struct Rules {
     pub echo_cancel: Mode,
     pub shock_guard: Mode,
     pub exposure_meter: Mode,
+    /// Filling the call form after a call.
+    pub call_form: Mode,
 }
 
 /// What a locked-or-not switch is now: the admin's lock, else the agent's own choice. Pure.

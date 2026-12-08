@@ -206,7 +206,7 @@ impl LiveDeviceSwitcher for LiveAudioSwitcher {
         let t = Instant::now();
         let (producer, consumer) = make_ring_buffer(2.0);
         let started = match device_id.as_deref() {
-            Some(id) => MicCapture::start_on_device_id(id, producer, self.counters.clone()),
+            Some(id) => MicCapture::start_on_device_id_no_fallback(id, producer, self.counters.clone()),
             None => MicCapture::start_default(producer, self.counters.clone()),
         };
         match started {
@@ -923,18 +923,11 @@ pub fn start(
     // `LiveAudioSwitcher::set_physical_mic` - this initial start is only
     // "next launch" in the sense that the persisted *starting* selection is
     // read once, here. ---
-    // A saved microphone that is no longer connected (unplugged headset, driver changed) can never open: capture
-    // then retries forever, logs an error every 2s and the output underruns ~100x/s. If the saved id is not in the
-    // current device list, use the system default mic instead (the saved setting itself is left untouched, so the
-    // headset is used again when it is plugged back in and the app restarted).
-    let physical_mic_id = settings.physical_mic_device_id.clone().filter(|id| {
-        let capture = enumerate_devices().capture;
-        let present = capture.is_empty() || capture.iter().any(|d| &d.id == id);
-        if !present {
-            crate::log_error!("[clearspeakrt] saved microphone is not connected; using the default microphone instead");
-        }
-        present
-    });
+    // The agent's chosen microphone only, never another in its place: one that is not connected yet (a headset
+    // switched on after Windows started ClearSpeak) is waited for, the window says "not connected", and it is used
+    // the moment it connects, also on another USB port or re-paired (found by name). Before, a missing headset at
+    // start meant the default mic for the whole session, while the picker still showed the headset.
+    let physical_mic_id = settings.physical_mic_device_id.clone();
     // Hidden test microphone (CLEARSPEAK_TEST_MIC, see test_input.rs): for machines with no microphone, e.g. the test VM.
     let mic_capture = match crate::test_input::from_env() {
         Some(source) => {
@@ -942,7 +935,7 @@ pub fn start(
             None
         }
         None => Some(match physical_mic_id.as_deref() {
-            Some(id) => MicCapture::start_on_device_id(id, mic_in_p, handles.counters.clone())
+            Some(id) => MicCapture::start_on_device_id_no_fallback(id, mic_in_p, handles.counters.clone())
                 .context("starting mic capture on the selected physical microphone device")?,
             None => MicCapture::start_default(mic_in_p, handles.counters.clone()).context("starting default mic capture")?,
         }),

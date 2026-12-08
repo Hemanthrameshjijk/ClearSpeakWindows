@@ -83,6 +83,8 @@ pub struct RecentRecording {
     pub secs: u64,
     /// The call's CRM form: its status ("pending", "done", "failed", "unavailable", "reviewed"), None without one.
     pub form: Option<String>,
+    /// The call has a `.jsonl` transcript, so its form can be filled (also for calls recorded before forms existed).
+    pub has_transcript: bool,
 }
 
 /// Seconds of audio in a WAV file of `bytes` with this 44-byte `header` (PCM). 0 when it is not a WAV header. Pure.
@@ -112,6 +114,7 @@ pub fn recent_recordings(dir: &Path, n: usize) -> Vec<RecentRecording> {
                 modified: meta.modified().ok()?,
                 secs,
                 form: None,
+                has_transcript: false,
                 path: p,
             })
         })
@@ -120,6 +123,7 @@ pub fn recent_recordings(dir: &Path, n: usize) -> Vec<RecentRecording> {
     out.truncate(n);
     for r in &mut out {
         r.form = crate::call_form::status_of(&crate::call_form::form_path(&r.path));
+        r.has_transcript = r.path.with_extension("jsonl").exists();
     }
     out
 }

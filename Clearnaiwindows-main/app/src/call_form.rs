@@ -76,10 +76,18 @@ pub fn default_form() -> Vec<Field> {
     ]
 }
 
+/// The form for this PC: the Admin Server's questions (the signed policy's `call_form_fields`), else
 /// `call_form.json` in the app data folder, else [`default_form`]. File format:
 /// `{"fields": [{"key": "...", "label": "...", "type": "text|phone|email|zip|state|choice|multi", "options": [...],
 /// "description": "..."}]}`. A file that does not parse is logged and the default used.
 pub fn load_form() -> Vec<Field> {
+    if let Some(v) = crate::server_link::policy::settings().call_form_fields {
+        match parse_fields(&v) {
+            Some(f) if !f.is_empty() => return f,
+            Some(_) => {}
+            None => crate::log_error!("[form] the Admin Server's call form does not parse: using this PC's form"),
+        }
+    }
     let path = crate::setup::app_data_dir().join("call_form.json");
     let Ok(s) = std::fs::read_to_string(&path) else { return default_form() };
     match parse_form(&s) {
@@ -93,8 +101,40 @@ pub fn load_form() -> Vec<Field> {
 
 pub fn parse_form(s: &str) -> Option<Vec<Field>> {
     let v: Value = serde_json::from_str(s).ok()?;
+    parse_fields(v.get("fields")?)
+}
+
+/// Whether the form is filled: the admin's lock, else the agent's switch.
+pub fn enabled(rule: crate::license_gate::Mode, own: bool) -> bool {
+    crate::license_gate::locked_or(rule, own)
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Text => "text",
+        Kind::Phone => "phone",
+        Kind::Email => "email",
+        Kind::Zip => "zip",
+        Kind::State => "state",
+        Kind::Choice => "choice",
+        Kind::Multi => "multi",
+    }
+}
+
+/// The form as JSON (the `fields` list), kept in each call's form file so it is shown with its own questions even
+/// after the admin changes them.
+pub fn form_value(form: &[Field]) -> Value {
+    Value::Array(
+        form.iter()
+            .map(|f| json!({"key": f.key, "label": f.label, "type": kind_name(f.kind), "options": f.options, "description": f.description}))
+            .collect(),
+    )
+}
+
+/// A `fields` list (see [`load_form`]). None when an entry is not valid.
+pub fn parse_fields(list: &Value) -> Option<Vec<Field>> {
     let mut out = Vec::new();
-    for f in v.get("fields")?.as_array()? {
+    for f in list.as_array()? {
         let key = f.get("key")?.as_str()?.trim().to_string();
         if key.is_empty() {
             return None;
@@ -485,6 +525,25 @@ pub fn rules(lines: &[Line]) -> Map<String, Value> {
     out
 }
 
+/// What the patterns found, under this form's keys: the phone to the form's first phone question, and so on for
+/// email, ZIP and state, whatever the admin named them. Pure.
+pub fn found_for(form: &[Field], found: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, kind) in [("phone_number", Kind::Phone), ("email", Kind::Email), ("zip_code", Kind::Zip), ("state", Kind::State)] {
+        if let (Some(v), Some(f)) = (found.get(k), form.iter().find(|f| f.kind == kind)) {
+            out.insert(f.key.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// During a call: (label, value) of what the patterns have heard so far, in the form's order. Light enough to run
+/// every second on an i3 (no model). Pure.
+pub fn live(form: &[Field], lines: &[Line]) -> Vec<(String, String)> {
+    let found = found_for(form, &rules(lines));
+    form.iter().filter_map(|f| found.get(&f.key).and_then(Value::as_str).map(|v| (f.label.clone(), v.to_string()))).collect()
+}
+
 fn norm_words(v: &str) -> Vec<String> {
     v.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -538,7 +597,7 @@ pub fn finish(form: &[Field], model: &Map<String, Value>, found: &Map<String, Va
         if !f.contains_key(k) {
             continue;
         }
-        if k == "email" {
+        if form.iter().any(|fl| &fl.key == k && fl.kind == Kind::Email) {
             if let (Some(m), Some(p)) = (f.get(k).and_then(Value::as_str), v.as_str()) {
                 if m.contains('@') && m.len() > p.len() {
                     continue;
@@ -697,6 +756,19 @@ struct Server {
     port: u16,
 }
 
+/// This process's form worker (started on first use): the engine fills forms after calls and on the Admin Server's
+/// `fill_form` command with the same one, so the model never runs twice at once.
+pub fn worker() -> &'static Worker {
+    WORKER.get_or_init(Worker::start)
+}
+
+/// The worker if something has used it (so a timer can tell it about calls without starting it).
+pub fn worker_if_started() -> Option<&'static Worker> {
+    WORKER.get()
+}
+
+static WORKER: std::sync::OnceLock<Worker> = std::sync::OnceLock::new();
+
 /// Fills call forms on its own thread, one call at a time, never during a call.
 pub struct Worker {
     tx: mpsc::Sender<PathBuf>,
@@ -729,10 +801,34 @@ impl Worker {
 
     /// Fill the form of the call whose files are `stem` (without extension) once no call is going on.
     pub fn queue(&self, stem: &Path) {
+        self.queue_call(stem, "");
+    }
+
+    /// The same, for the call `call_id` (the Admin Server's id for it; "" when not known). The form file says
+    /// "pending" until it is filled; a call id it already has is kept.
+    pub fn queue_call(&self, stem: &Path, call_id: &str) {
+        self.queue_with(stem, call_id, None);
+    }
+
+    /// The same, with questions asked only about this call (from the Admin Server's call page), filled after the
+    /// form's own. Questions asked earlier about this call are kept.
+    pub fn queue_with(&self, stem: &Path, call_id: &str, extra: Option<&[Field]>) {
         let path = form_path(stem);
-        if !path.exists() {
-            write_json(&path, &json!({"status": "pending", "reviewed": false}));
+        let old = read_value(&path);
+        let id = if call_id.is_empty() { old.get("call_id").and_then(Value::as_str).unwrap_or("").to_string() } else { call_id.to_string() };
+        let mut v = json!({"status": "pending", "reviewed": false});
+        if !id.is_empty() {
+            v["call_id"] = json!(id);
         }
+        let mut asked = old.get("extra_form").and_then(parse_fields).unwrap_or_default();
+        for f in extra.unwrap_or(&[]) {
+            asked.retain(|a| a.key != f.key);
+            asked.push(f.clone());
+        }
+        if !asked.is_empty() {
+            v["extra_form"] = form_value(&asked);
+        }
+        write_json(&path, &v);
         let _ = self.tx.send(stem.to_path_buf());
     }
 
@@ -785,13 +881,111 @@ fn run(rx: mpsc::Receiver<PathBuf>, in_call: Arc<AtomicBool>, server: Arc<Mutex<
 /// The work was cut short by a call: try again after it.
 struct Retry;
 
+fn read_value(path: &Path) -> Value {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))
+}
+
+/// Sends a filled (or checked) form to the Admin Server, when its policy asks for forms and the call's id is known.
+/// Any process (the engine sends it on).
+pub fn send(v: &Value) {
+    let Some(call_id) = v.get("call_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
+    if v.get("status").and_then(Value::as_str) == Some("pending") || !crate::server_link::policy::settings().form_upload {
+        return;
+    }
+    let pick = |k: &str| v.get(k).cloned().unwrap_or(Value::Null);
+    crate::server_link::outbox::drop_event(
+        "call.form",
+        json!({"call_id": call_id, "status": pick("status"), "reviewed": pick("reviewed"), "fields": pick("fields"),
+               "form": pick("form"), "model": pick("model"), "error": pick("error")}),
+    );
+}
+
+/// The Admin Server asked for the form of its call `call_id` (that started at `start_ms`, unix ms): the form this PC
+/// has is sent again, else the call's transcript is found (by the call id kept with its form, else by when its file
+/// was made) and the form filled between calls, then sent. Ok = what to report.
+/// The form plus questions asked about one call (an asked question with the form's key replaces it). Pure.
+pub fn with_extra(mut form: Vec<Field>, extra: &[Field]) -> Vec<Field> {
+    for f in extra {
+        form.retain(|x| x.key != f.key);
+        form.push(f.clone());
+    }
+    form
+}
+
+pub fn fill_for_server(call_id: &str, start_ms: u64, extra: &[Field]) -> Result<String, String> {
+    let rule = crate::server_link::policy::current().map_or(crate::license_gate::Mode::Agent, |p| p.rules().call_form);
+    if !enabled(rule, crate::settings::load().call_form_on) {
+        return Err("the call form is switched off on this PC".into());
+    }
+    if call_id.is_empty() {
+        return Err("no call id".into());
+    }
+    let dir = crate::setup::app_data_dir().join("transcripts");
+    let stem = find_call(&dir, call_id, start_ms).ok_or("this call's transcript is not on the PC (deleted, or the live transcript was off)")?;
+    let path = form_path(&stem);
+    let v = read_value(&path);
+    let had = v.get("extra_form").and_then(parse_fields).unwrap_or_default();
+    let now = with_extra(with_extra(load_form(), &had), extra);
+    let same = v.get("form").and_then(parse_fields).is_some_and(|f| f == now);
+    let filled = matches!(v.get("status").and_then(Value::as_str), Some("done")) || v.get("reviewed").and_then(Value::as_bool) == Some(true);
+    if filled && same {
+        let mut v = v;
+        v["call_id"] = json!(call_id);
+        write_json(&path, &v);
+        send(&v);
+        return Ok("sent the form this PC has".into());
+    }
+    worker().queue_with(&stem, call_id, Some(extra));
+    Ok(if filled { "the questions changed: filling the form again (between calls)" } else { "filling the form (between calls); it is sent when done" }.into())
+}
+
+/// The call's files (stem) in `dir`: the one whose form has this call id, else the transcript made within 2 minutes
+/// of `start_ms` (the files are made when the call starts; a little pre-roll and clock drift allowed).
+pub fn find_call(dir: &Path, call_id: &str, start_ms: u64) -> Option<PathBuf> {
+    let files: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    for p in files.iter().filter(|p| p.to_string_lossy().ends_with(".form.json")) {
+        if read_value(p).get("call_id").and_then(Value::as_str) == Some(call_id) {
+            let s = p.to_string_lossy();
+            return Some(PathBuf::from(s.trim_end_matches(".form.json")));
+        }
+    }
+    if start_ms == 0 {
+        return None;
+    }
+    let ms = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64);
+    files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .filter_map(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            let made = ms(m.created().or_else(|_| m.modified()).ok()?)?;
+            Some((made.abs_diff(start_ms), p.with_extension("")))
+        })
+        .filter(|(d, _)| *d <= 120_000)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, s)| s)
+}
+
 fn fill(stem: &Path, in_call: &AtomicBool, server: &Mutex<Option<Server>>) -> Result<(), Retry> {
     let out = form_path(stem);
+    let call_id = read_value(&out).get("call_id").and_then(Value::as_str).unwrap_or("").to_string();
+    let asked = read_value(&out).get("extra_form").and_then(parse_fields).unwrap_or_default();
+    let write_json = |path: &Path, v: &Value| {
+        let mut v = v.clone();
+        if !call_id.is_empty() {
+            v["call_id"] = json!(call_id);
+        }
+        if !asked.is_empty() {
+            v["extra_form"] = form_value(&asked); // asked about this call: kept for the next fill
+        }
+        write_json(path, &v);
+        send(&v);
+    };
     let jsonl = PathBuf::from(format!("{}.jsonl", stem.to_string_lossy()));
     let lines = read_jsonl(&std::fs::read_to_string(&jsonl).unwrap_or_default());
-    let form = load_form();
-    let found = rules(&lines);
-    let base = |status: &str| json!({"status": status, "reviewed": false, "found_by_patterns": found.clone()});
+    let form = with_extra(load_form(), &asked);
+    let found = found_for(&form, &rules(&lines));
+    let base = |status: &str| json!({"status": status, "reviewed": false, "found_by_patterns": found.clone(), "form": form_value(&form)});
     if lines.is_empty() {
         let mut v = base("failed");
         v["error"] = json!("the call has no transcript");
@@ -936,6 +1130,8 @@ fn as_text(v: Option<&Value>) -> String {
 /// The form file at `path` with the form's labels. None when it cannot be read.
 pub fn read_shown(path: &Path, form: &[Field]) -> Option<Shown> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let own = v.get("form").and_then(parse_fields).filter(|f| !f.is_empty());
+    let form = own.as_deref().unwrap_or(form);
     let fields = v.get("fields").cloned().unwrap_or(json!({}));
     Some(Shown {
         path: path.to_path_buf(),
@@ -964,6 +1160,8 @@ pub fn save_shown(s: &Shown, form: &[Field]) -> std::io::Result<()> {
             v["fields_before_review"] = old;
         }
     }
+    let own = v.get("form").and_then(parse_fields).filter(|f| !f.is_empty());
+    let form = own.as_deref().unwrap_or(form);
     let mut fields = Map::new();
     for (key, _, val) in &s.rows {
         let kind = form.iter().find(|f| &f.key == key).map(|f| f.kind).unwrap_or(Kind::Text);
@@ -986,7 +1184,9 @@ pub fn save_shown(s: &Shown, form: &[Field]) -> std::io::Result<()> {
     }
     let tmp = s.path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default())?;
-    std::fs::rename(&tmp, &s.path)
+    std::fs::rename(&tmp, &s.path)?;
+    send(&v); // the checked answers replace the model's on the Admin Server
+    Ok(())
 }
 
 /// "Label: value" lines for pasting into a CRM or a note.
@@ -1140,5 +1340,72 @@ mod tests {
         assert_eq!(status_of(&p).as_deref(), Some("reviewed"));
         assert!(copy_text(&read_shown(&p, &form).unwrap()).contains("Caller name: Charles"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_questions_get_the_pattern_answers_by_type() {
+        let form = parse_fields(&json!([
+            {"key": "cb", "label": "Callback number", "type": "phone"},
+            {"key": "mail", "label": "Email", "type": "email"},
+            {"key": "pin", "label": "Postcode", "type": "zip"},
+            {"key": "why", "label": "Reason", "type": "choice", "options": ["billing", "other"]}
+        ]))
+        .unwrap();
+        let lines = vec![l("Caller", 5, "my callback number is five six three five one three four six five nine and the zip is 52001")];
+        let live = live(&form, &lines);
+        assert_eq!(live, vec![("Callback number".to_string(), "5635134659".to_string()), ("Postcode".to_string(), "52001".to_string())]);
+        let done = finish(&form, &Map::new(), &found_for(&form, &rules(&lines)), &lines);
+        assert_eq!((done["cb"].as_str(), done["pin"].as_str(), &done["why"]), (Some("5635134659"), Some("52001"), &Value::Null));
+        assert!(parse_fields(&json!([{"key": "x", "type": "choice"}])).is_none(), "a choice needs options");
+    }
+
+    #[test]
+    fn a_call_keeps_the_questions_it_was_filled_with() {
+        let form = vec![field("cb", "Callback number", Kind::Phone, "", &[]), field("why", "Reason", Kind::Multi, "", &["a", "b"])];
+        assert_eq!(parse_fields(&form_value(&form)).unwrap(), form, "the form survives the trip through JSON");
+        let dir = std::env::temp_dir().join(format!("cs-form-own-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("x_call.form.json");
+        write_json(&p, &json!({"status": "done", "fields": {"cb": "5551234567", "why": ["a"]}, "form": form_value(&form)}));
+        // The admin has changed the questions since: the call still shows its own.
+        let shown = read_shown(&p, &default_form()).unwrap();
+        assert_eq!(shown.rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), vec!["Callback number", "Reason"]);
+        let mut edited = shown.clone();
+        edited.rows[1].2 = "a, b".into();
+        save_shown(&edited, &default_form()).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["fields"]["why"], json!(["a", "b"]), "the multi answer is saved as a list by the call's own form");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_server_s_call_is_found_by_its_id_or_by_when_it_started() {
+        let dir = std::env::temp_dir().join(format!("cs-form-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("2026-12-07_10-00-00_call");
+        let b = dir.join("2026-12-07_11-00-00_call");
+        std::fs::write(a.with_extension("jsonl"), "{}\n").unwrap();
+        std::fs::write(b.with_extension("jsonl"), "{}\n").unwrap();
+        write_json(&form_path(&b), &json!({"status": "done", "call_id": "CALL-B"}));
+        assert_eq!(find_call(&dir, "CALL-B", 0), Some(b.clone()), "by the id kept with its form");
+        let made = std::fs::metadata(a.with_extension("jsonl")).unwrap().created().unwrap();
+        let ms = made.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        // Both files were just made: the nearer start time wins, and nothing is found hours away.
+        assert!(find_call(&dir, "CALL-A", ms + 5_000).is_some());
+        assert_eq!(find_call(&dir, "CALL-A", ms + 3_600_000), None);
+        assert_eq!(find_call(&dir, "CALL-A", 0), None, "no id match and no start time: nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn questions_asked_about_one_call_join_the_form() {
+        let form = vec![field("cb", "Callback", Kind::Phone, "", &[]), field("why", "Reason", Kind::Text, "", &[])];
+        let asked = vec![field("ask_claim", "Claim number given?", Kind::Choice, "", &["yes", "no"]), field("why", "Why exactly", Kind::Text, "", &[])];
+        let all = with_extra(form, &asked);
+        assert_eq!(all.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), vec!["cb", "ask_claim", "why"]);
+        assert_eq!(all[2].label, "Why exactly", "an asked question with the form's key replaces it");
+        let body = request_body(&all, "Agent: hi");
+        assert_eq!(body["response_format"]["json_schema"]["schema"]["properties"]["ask_claim"]["enum"], json!(["yes", "no"]));
     }
 }

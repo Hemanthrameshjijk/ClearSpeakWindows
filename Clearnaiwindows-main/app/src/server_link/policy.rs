@@ -63,6 +63,14 @@ pub struct PolicySettings {
     pub record_method: String,
     /// Days recordings and transcripts stay on the PC; 0 = the PC's own setting.
     pub keep_days: u32,
+    /// Filling the call form after a call: "on" / "off" (locked) or "agent" (the agent's own switch); `None` from a
+    /// server older than this rule.
+    pub call_form: Option<String>,
+    /// The admin's call form questions (`[{"key","label","type","options","description"}]`); `None` or empty = the
+    /// PC's own `call_form.json` or the built-in form.
+    pub call_form_fields: Option<serde_json::Value>,
+    /// Send each call's filled form to the Admin Server (shown on the call's page there). Off unless the admin says.
+    pub form_upload: bool,
 }
 
 impl Default for PolicySettings {
@@ -92,6 +100,9 @@ impl Default for PolicySettings {
             record_sides: "both".into(),
             record_method: "agent".into(),
             keep_days: 0,
+            call_form: None,
+            call_form_fields: None,
+            form_upload: false,
         }
     }
 }
@@ -233,6 +244,7 @@ impl Policy {
             echo_cancel: lock(&self.settings.echo_cancel),
             shock_guard: lock(&self.settings.shock_guard),
             exposure_meter: lock(&self.settings.exposure_meter),
+            call_form: lock(&self.settings.call_form),
         }
     }
 }
@@ -467,6 +479,17 @@ pub(crate) mod tests {
         assert!(!old.settings.no_password(), "an older server's default does not open the window");
         let none = verify(&make(1, "dev1", "{}", &SECRET), &anchor()).unwrap().rules();
         assert_eq!((none.transcript, none.record), (Mode::Agent, Mode::Agent), "older servers: the agent's choice");
+    }
+
+    #[test]
+    fn the_call_form_comes_from_the_policy() {
+        let body = r#"{"v":1,"org":"org1","uid":"u1","dev":"dev1","ver":3,"settings":{"call_form":"off","call_form_fields":[{"key":"cb","label":"Callback","type":"phone"}]}}"#;
+        let p = verify(&license::token::sign_bytes(PREFIX, body.as_bytes(), &SECRET), &anchor()).unwrap();
+        assert_eq!(p.rules().call_form, Mode::Off);
+        let f = crate::call_form::parse_fields(p.settings.call_form_fields.as_ref().unwrap()).unwrap();
+        assert_eq!((f[0].key.as_str(), f[0].kind), ("cb", crate::call_form::Kind::Phone));
+        let none = verify(&make(1, "dev1", "{}", &SECRET), &anchor()).unwrap();
+        assert_eq!((none.rules().call_form, none.settings.call_form_fields), (Mode::Agent, None), "older servers: as today");
     }
 
     #[test]
