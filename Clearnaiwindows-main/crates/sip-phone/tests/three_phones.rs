@@ -15,20 +15,22 @@ fn wait(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     panic!("timed out waiting for: {what}");
 }
 
-fn phone(user: &str, port: u16, dir: &std::path::Path) -> Phone {
+fn phone(user: &str, port: u16, dir: &std::path::Path, opus: bool) -> Phone {
     let p = Phone::start(dir.to_path_buf()).expect("phone starts");
     p.send(Command::SignIn(Account {
         user: user.into(),
         local_ip: Some("127.0.0.1".parse().unwrap()),
         local_port: port,
+        opus,
         ..Default::default()
     }));
     wait(&format!("{user} ready"), 5, || p.snapshot().reg == RegState::On);
     p
 }
 
+/// One second of a tone at 48 kHz (the mixer's rate).
 fn tone(hz: f32) -> Vec<f32> {
-    (0..8000).map(|i| 0.3 * (2.0 * std::f32::consts::PI * hz * i as f32 / 8000.0).sin()).collect()
+    (0..48_000).map(|i| 0.3 * (2.0 * std::f32::consts::PI * hz * i as f32 / 48_000.0).sin()).collect()
 }
 
 fn heard(p: &Phone) -> f32 {
@@ -52,12 +54,13 @@ fn last_call(s: &Snapshot) -> &sip_phone::CallRecord {
 #[test]
 fn three_phones() {
     let dir = std::env::temp_dir().join(format!("sip-phone-test-{}", std::process::id()));
-    let alice = phone("alice", 25180, &dir);
-    let bob = phone("bob", 25181, &dir);
-    let carol = phone("carol", 25182, &dir);
+    let alice = phone("alice", 25180, &dir, true);
+    let bob = phone("bob", 25181, &dir, true);
+    // Carol's PBX "does not do Opus": her calls fall back to G.711, also inside alice's conference.
+    let carol = phone("carol", 25182, &dir, false);
     alice.test_media().lock().unwrap().test_signal = Some(tone(1000.0));
 
-    // --- Call, ring, answer, audio ---
+    // --- Call, ring, answer, audio (Opus: both offer it) ---
     alice.send(Command::Dial { line: 0, target: "sip:bob@127.0.0.1:25181".into() });
     wait("bob rings", 5, || line(&bob, 0).state == LineState::Ringing);
     assert_eq!(line(&bob, 0).remote, "alice");
@@ -65,7 +68,9 @@ fn three_phones() {
     wait("alice hears ringing", 3, || line(&alice, 0).ringing);
     bob.send(Command::Answer { line: 0 });
     wait("both connected", 5, || line(&alice, 0).state == LineState::Connected && line(&bob, 0).state == LineState::Connected);
+    wait("Opus chosen", 3, || line(&alice, 0).codec == "Opus" && line(&bob, 0).codec == "Opus");
     wait("bob hears alice's tone", 5, || heard(&bob) > 0.1);
+    wait("caller level shown", 3, || line(&bob, 0).level > 0.1);
     wait("packets counted", 3, || line(&bob, 0).rx_packets > 10 && line(&alice, 0).tx_packets > 10);
 
     // --- Hold and resume ---
@@ -107,21 +112,44 @@ fn three_phones() {
     alice.send(Command::Dial { line: 0, target: "sip:bob@127.0.0.1:25181".into() });
     wait("alice told busy", 5, || line(&alice, 0).state == LineState::Idle && alice.snapshot().history.len() == 2);
     assert_eq!(last_call(&alice.snapshot()).note, "Busy");
-    assert_eq!(last_call(&bob.snapshot()).direction, Direction::Missed);
+    assert_eq!(last_call(&bob.snapshot()).direction, Direction::Declined);
+    assert_eq!(last_call(&bob.snapshot()).note, "DND was on");
     bob.send(Command::SetDnd(false));
 
-    // --- Caller cancels before answer ---
+    // --- Caller cancels before answer: missed, with the ring time ---
     alice.send(Command::Dial { line: 0, target: "sip:bob@127.0.0.1:25181".into() });
     wait("bob rings again", 5, || line(&bob, 0).state == LineState::Ringing);
+    std::thread::sleep(Duration::from_millis(1100));
     alice.send(Command::Hangup { line: 0 });
     wait("bob stops ringing", 5, || line(&bob, 0).state == LineState::Idle);
     assert_eq!(last_call(&bob.snapshot()).direction, Direction::Missed);
+    assert!(last_call(&bob.snapshot()).ring_secs >= 1, "ring time kept");
+
+    // --- Bob declines: declined, not missed ---
+    alice.send(Command::Dial { line: 0, target: "sip:bob@127.0.0.1:25181".into() });
+    wait("bob rings a third time", 5, || line(&bob, 0).state == LineState::Ringing);
+    bob.send(Command::Hangup { line: 0 });
+    wait("alice told", 5, || line(&alice, 0).state == LineState::Idle);
+    assert_eq!(last_call(&bob.snapshot()).direction, Direction::Declined);
+
+    // --- Talk first: alice holds bob, calls carol (G.711 only), then calls it off and is back with bob ---
+    bob.send(Command::SetAutoAnswer(true));
+    carol.send(Command::SetAutoAnswer(true));
+    alice.send(Command::Dial { line: 0, target: "sip:bob@127.0.0.1:25181".into() });
+    wait("bob answers", 5, || line(&alice, 0).state == LineState::Connected);
+    alice.send(Command::Consult { line: 0, target: "sip:carol@127.0.0.1:25182".into() });
+    wait("carol on the consultation line", 5, || line(&alice, 1).state == LineState::Connected);
+    assert_eq!(line(&alice, 1).consult_of, Some(0));
+    assert_eq!(line(&alice, 0).state, LineState::Held, "bob waits on hold");
+    assert!(line(&alice, 1).codec.starts_with("G.711"), "carol has no Opus: {}", line(&alice, 1).codec);
+    alice.send(Command::CancelConsult { line: 0 });
+    wait("back with bob", 5, || line(&alice, 1).state == LineState::Idle && line(&alice, 0).state == LineState::Connected);
+    alice.send(Command::Hangup { line: 0 });
+    wait("bob idle", 5, || line(&bob, 0).state == LineState::Idle);
 
     // --- Conference: alice calls bob and carol, joins them; carol hears bob through alice ---
     alice.test_media().lock().unwrap().test_signal = None;
     bob.test_media().lock().unwrap().test_signal = Some(tone(600.0));
-    bob.send(Command::SetAutoAnswer(true));
-    carol.send(Command::SetAutoAnswer(true));
     alice.send(Command::Dial { line: 0, target: "sip:bob@127.0.0.1:25181".into() });
     wait("bob auto-answers", 5, || line(&alice, 0).state == LineState::Connected);
     alice.send(Command::Dial { line: 1, target: "sip:carol@127.0.0.1:25182".into() });

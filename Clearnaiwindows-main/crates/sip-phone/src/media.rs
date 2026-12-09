@@ -1,11 +1,15 @@
 //! Call audio: RTP in and out of each line, the 20 ms mixer (mic -> lines, lines -> speaker, conference mixing),
 //! keypad tones (RFC 4733 telephone-event) and recording.
 //!
+//! Everything is mixed at 48 kHz, the engine's rate. Each line converts to its codec: Opus runs at 48 kHz as is;
+//! G.711 lines go down to 8 kHz on the way out and back up on the way in (each line with its own filters).
+//!
 //! The engine hands the processed (noise-cleaned, accent-converted) 48 kHz microphone to [`feed_mic`] from its audio
-//! thread; the mixer plays the callers into the speaker ring the app gives it with [`Media::speaker`].
+//! thread; the mixer plays the callers into the speaker ring the app gives it with [`Media::set_speaker`].
 
 use crate::g711;
 use crate::resample::{Down6, Up6};
+use crate::sdp::{Codec, Kind};
 use crate::LINES;
 use dsp_core::{Consumer, Producer};
 use std::collections::VecDeque;
@@ -16,15 +20,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
+/// 20 ms at 48 kHz.
+pub const FRAME: usize = 960;
 /// 20 ms at 8 kHz.
-pub const PTIME_SAMPLES: usize = 160;
+pub const FRAME8: usize = 160;
 const TICK: Duration = Duration::from_millis(20);
-/// Start playing a caller once this much has arrived (60 ms), and drop back to it when more than `JITTER_MAX` waits.
-const JITTER_TARGET: usize = 480;
-const JITTER_MAX: usize = 1600;
+/// Start playing a caller once 60 ms has arrived, and drop back to that when more than 200 ms waits.
+const JITTER_TARGET: usize = 3 * FRAME;
+const JITTER_MAX: usize = 10 * FRAME;
 /// A tone lasts 160 ms, then a 60 ms gap before the next one.
 const DTMF_TICKS: u32 = 8;
 const DTMF_GAP_TICKS: u32 = 3;
+/// Opus voice bitrate (wideband speech is clear at 24-32 kbit/s).
+const OPUS_BITRATE: i32 = 32_000;
 
 // ---------------------------------------------------------------------------------------------------------------
 // The microphone tap
@@ -56,6 +64,36 @@ pub fn mic_wanted() -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Codecs per line
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One line's encoder and decoder state.
+enum Coder {
+    G711 { down: Down6, up: Up6 },
+    Opus { enc: Box<opus::Encoder>, dec: Box<opus::Decoder> },
+}
+
+impl Coder {
+    fn new(codec: Codec) -> Coder {
+        if codec.kind == Kind::Opus {
+            let enc = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip);
+            let dec = opus::Decoder::new(48_000, opus::Channels::Mono);
+            if let (Ok(mut enc), Ok(dec)) = (enc, dec) {
+                let _ = enc.set_bitrate(opus::Bitrate::Bits(OPUS_BITRATE));
+                let _ = enc.set_inband_fec(true);
+                let _ = enc.set_packet_loss_perc(5);
+                return Coder::Opus { enc: Box::new(enc), dec: Box::new(dec) };
+            }
+        }
+        Coder::G711 { down: Down6::default(), up: Up6::default() }
+    }
+
+    fn is_opus(&self) -> bool {
+        matches!(self, Coder::Opus { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Lines
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -65,13 +103,21 @@ struct Dtmf {
     start_ts: u32,
 }
 
+/// Recording of one line: 8 kHz stereo (left = agent, right = caller).
+struct Recorder {
+    wav: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
+    agent: Down6,
+    caller: Down6,
+}
+
 pub struct LineMedia {
     gen: u64,
     socket: Arc<UdpSocket>,
     remote: SocketAddr,
     /// The first packet's source replaced `remote` (symmetric RTP: works behind NAT).
     learned: bool,
-    pt: u8,
+    codec: Codec,
+    coder: Coder,
     dtmf_pt: Option<u8>,
     ssrc: u32,
     seq: u16,
@@ -82,24 +128,27 @@ pub struct LineMedia {
     /// The caller is heard (not on hold either way).
     pub play: bool,
     pub conf: bool,
-    jitter: VecDeque<i16>,
+    /// The caller at 48 kHz, waiting to be played.
+    jitter: VecDeque<f32>,
     primed: bool,
     dtmf_queue: VecDeque<u8>,
     dtmf: Option<Dtmf>,
     dtmf_gap: u32,
-    recorder: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
+    recorder: Option<Recorder>,
     pub record_path: Option<PathBuf>,
     pub rx_packets: u64,
     pub tx_packets: u64,
     pub last_rx: Option<Instant>,
+    /// How loud the caller was over the last 20 ms (0..1, for the window's waveform).
+    pub level: f32,
     recv_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for LineMedia {
     fn drop(&mut self) {
         self.recv_task.abort();
-        if let Some(w) = self.recorder.take() {
-            let _ = w.finalize();
+        if let Some(r) = self.recorder.take() {
+            let _ = r.wav.finalize();
         }
     }
 }
@@ -109,6 +158,7 @@ impl Drop for LineMedia {
 pub struct LineStats {
     pub rx_packets: u64,
     pub tx_packets: u64,
+    pub level: f32,
 }
 
 pub struct Media {
@@ -119,13 +169,13 @@ pub struct Media {
     pub muted: bool,
     speaker: Option<Producer<f32>>,
     mic: Consumer<f32>,
-    down: Down6,
-    up: Up6,
-    mic8k: VecDeque<f32>,
-    /// Test only: a fixed signal instead of the microphone (8 kHz samples, looped).
+    mic48: VecDeque<f32>,
+    /// How loud the agent was over the last 20 ms (0..1).
+    pub mic_level: f32,
+    /// Test only: a fixed 48 kHz signal instead of the microphone (looped).
     pub test_signal: Option<Vec<f32>>,
     test_pos: usize,
-    /// Test only: the last 8 kHz speaker output (before resampling).
+    /// Test only: the last 20 ms played to the speaker (48 kHz).
     pub last_speaker: Vec<f32>,
 }
 
@@ -140,6 +190,10 @@ fn ssrc_seed(gen: u64) -> u32 {
     x as u32
 }
 
+fn peak(s: &[f32]) -> f32 {
+    s.iter().fold(0.0f32, |m, v| m.max(v.abs())).min(1.0)
+}
+
 impl Media {
     pub fn new() -> MediaRef {
         let (p, c) = dsp_core::make_ring_buffer(1.0);
@@ -152,9 +206,8 @@ impl Media {
             muted: false,
             speaker: None,
             mic: c,
-            down: Down6::default(),
-            up: Up6::default(),
-            mic8k: VecDeque::new(),
+            mic48: VecDeque::new(),
+            mic_level: 0.0,
             test_signal: None,
             test_pos: 0,
             last_speaker: Vec::new(),
@@ -174,7 +227,10 @@ impl Media {
     }
 
     pub fn stats(&self, i: usize) -> LineStats {
-        self.lines[i].as_ref().map(|l| LineStats { rx_packets: l.rx_packets, tx_packets: l.tx_packets }).unwrap_or_default()
+        self.lines[i]
+            .as_ref()
+            .map(|l| LineStats { rx_packets: l.rx_packets, tx_packets: l.tx_packets, level: l.level })
+            .unwrap_or_default()
     }
 
     pub fn stop(&mut self, i: usize) {
@@ -192,8 +248,8 @@ impl Media {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let spec = hound::WavSpec { channels: 2, sample_rate: 8000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-        let w = hound::WavWriter::create(&path, spec).map_err(|e| e.to_string())?;
-        l.recorder = Some(w);
+        let wav = hound::WavWriter::create(&path, spec).map_err(|e| e.to_string())?;
+        l.recorder = Some(Recorder { wav, agent: Down6::default(), caller: Down6::default() });
         l.record_path = Some(path);
         Ok(())
     }
@@ -201,8 +257,8 @@ impl Media {
     /// Stops recording; returns the file.
     pub fn stop_recording(&mut self, i: usize) -> Option<PathBuf> {
         let l = self.lines[i].as_mut()?;
-        if let Some(w) = l.recorder.take() {
-            let _ = w.finalize();
+        if let Some(r) = l.recorder.take() {
+            let _ = r.wav.finalize();
         }
         l.record_path.take()
     }
@@ -228,10 +284,15 @@ impl Media {
     pub fn supports_rfc4733(&self, i: usize) -> bool {
         self.lines[i].as_ref().is_some_and(|l| l.dtmf_pt.is_some())
     }
+
+    /// The codec line `i` uses now.
+    pub fn codec(&self, i: usize) -> Option<Codec> {
+        self.lines[i].as_ref().map(|l| l.codec)
+    }
 }
 
 /// Starts RTP for line `i` on an already-bound socket. Replaces whatever the line had.
-pub fn start_line(media: &MediaRef, i: usize, socket: UdpSocket, remote: SocketAddr, pt: u8, dtmf_pt: Option<u8>) {
+pub fn start_line(media: &MediaRef, i: usize, socket: UdpSocket, remote: SocketAddr, codec: Codec, dtmf_pt: Option<u8>) {
     let socket = Arc::new(socket);
     let mut m = media.lock().unwrap_or_else(|e| e.into_inner());
     let gen = m.next_gen;
@@ -242,7 +303,8 @@ pub fn start_line(media: &MediaRef, i: usize, socket: UdpSocket, remote: SocketA
         socket,
         remote,
         learned: false,
-        pt,
+        codec,
+        coder: Coder::new(codec),
         dtmf_pt,
         ssrc: ssrc_seed(gen),
         seq: (ssrc_seed(gen ^ 0xABCD) & 0x7FFF) as u16,
@@ -261,19 +323,25 @@ pub fn start_line(media: &MediaRef, i: usize, socket: UdpSocket, remote: SocketA
         rx_packets: 0,
         tx_packets: 0,
         last_rx: None,
+        level: 0.0,
         recv_task,
     });
 }
 
 /// The other side moved its media (re-INVITE) or changed codec.
-pub fn update_remote(media: &MediaRef, i: usize, remote: SocketAddr, pt: u8, dtmf_pt: Option<u8>) {
+pub fn update_remote(media: &MediaRef, i: usize, remote: SocketAddr, codec: Codec, dtmf_pt: Option<u8>) {
     let mut m = media.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(l) = m.lines[i].as_mut() {
         if l.remote != remote {
             l.remote = remote;
             l.learned = false;
         }
-        l.pt = pt;
+        if l.codec.kind != codec.kind {
+            l.coder = Coder::new(codec);
+            l.jitter.clear();
+            l.primed = false;
+        }
+        l.codec = codec;
         l.dtmf_pt = dtmf_pt;
     }
 }
@@ -312,7 +380,9 @@ fn rtp_header(out: &mut Vec<u8>, marker: bool, pt: u8, seq: u16, ts: u32, ssrc: 
 
 async fn recv_loop(media: MediaRef, i: usize, gen: u64, socket: Arc<UdpSocket>) {
     let mut buf = vec![0u8; 2048];
-    let mut pcm = Vec::with_capacity(PTIME_SAMPLES);
+    let mut pcm16 = Vec::with_capacity(FRAME8);
+    let mut pcm8 = Vec::with_capacity(FRAME8);
+    let mut pcm48 = vec![0.0f32; 5760];
     loop {
         let Ok((n, from)) = socket.recv_from(&mut buf).await else {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -327,15 +397,26 @@ async fn recv_loop(media: MediaRef, i: usize, gen: u64, socket: Arc<UdpSocket>) 
         }
         l.rx_packets += 1;
         l.last_rx = Some(Instant::now());
-        if pt != g711::PT_PCMU && pt != g711::PT_PCMA {
-            continue; // telephone-event, comfort noise...
-        }
-        if !l.play {
+        // Only the call's audio codec: telephone-event, comfort noise and anything else are skipped.
+        if pt != l.codec.pt || !l.play {
             continue;
         }
-        pcm.clear();
-        g711::decode(pt, payload, &mut pcm);
-        l.jitter.extend(pcm.iter().copied());
+        match &mut l.coder {
+            Coder::G711 { up, .. } => {
+                pcm16.clear();
+                g711::decode(pt, payload, &mut pcm16);
+                pcm8.clear();
+                pcm8.extend(pcm16.iter().map(|&s| s as f32 / 32768.0));
+                let mut out = Vec::with_capacity(pcm8.len() * 6);
+                up.process(&pcm8, &mut out);
+                l.jitter.extend(out);
+            }
+            Coder::Opus { dec, .. } => {
+                if let Ok(n) = dec.decode_float(payload, &mut pcm48, false) {
+                    l.jitter.extend(pcm48[..n].iter().copied());
+                }
+            }
+        }
         if l.jitter.len() > JITTER_MAX {
             let drop = l.jitter.len() - JITTER_TARGET;
             l.jitter.drain(..drop);
@@ -347,11 +428,11 @@ async fn recv_loop(media: MediaRef, i: usize, gen: u64, socket: Arc<UdpSocket>) 
 pub async fn mixer_loop(media: MediaRef) {
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut scratch48 = vec![0.0f32; 4096];
+    let mut scratch = Vec::with_capacity(8192);
     loop {
         tick.tick().await;
         let mut m = media.lock().unwrap_or_else(|e| e.into_inner());
-        mix_once(&mut m, &mut scratch48);
+        mix_once(&mut m, &mut scratch);
     }
 }
 
@@ -360,79 +441,84 @@ fn to_i16(x: f32) -> i16 {
 }
 
 /// One 20 ms step. Public for the tests.
-pub fn mix_once(m: &mut Media, scratch48: &mut Vec<f32>) {
+pub fn mix_once(m: &mut Media, scratch: &mut Vec<f32>) {
     let live = m.live();
     MIC_WANTED.store(live, Ordering::Relaxed);
 
-    // Microphone: drain the engine's 48 kHz frames into 8 kHz.
+    // Microphone: the engine's 48 kHz frames.
     let available = m.mic.slots();
     if available > 0 {
-        scratch48.clear();
+        scratch.clear();
         if let Ok(chunk) = m.mic.read_chunk(available) {
             let (a, b) = chunk.as_slices();
-            scratch48.extend_from_slice(a);
-            scratch48.extend_from_slice(b);
+            scratch.extend_from_slice(a);
+            scratch.extend_from_slice(b);
             chunk.commit_all();
         }
-        let mut out = Vec::with_capacity(scratch48.len() / 6 + 1);
-        m.down.process(scratch48, &mut out);
-        m.mic8k.extend(out);
+        m.mic48.extend(scratch.iter().copied());
     }
     // Keep at most 60 ms of microphone waiting (the engine and this timer drift apart slowly).
-    while m.mic8k.len() > JITTER_TARGET {
-        m.mic8k.pop_front();
+    while m.mic48.len() > JITTER_TARGET {
+        m.mic48.pop_front();
     }
     if !live {
-        m.mic8k.clear();
+        m.mic48.clear();
+        m.mic_level = 0.0;
         for l in m.lines.iter_mut().flatten() {
-            l.ts = l.ts.wrapping_add(PTIME_SAMPLES as u32);
+            l.ts = l.ts.wrapping_add(l.codec.frame_ts());
+            l.level = 0.0;
         }
         return;
     }
-    let mut mic = [0.0f32; PTIME_SAMPLES];
+    let mut mic = vec![0.0f32; FRAME];
     if let Some(sig) = m.test_signal.as_ref().filter(|s| !s.is_empty()) {
         for v in mic.iter_mut() {
             *v = sig[m.test_pos % sig.len()];
             m.test_pos += 1;
         }
-    } else if m.mic8k.len() >= PTIME_SAMPLES {
+    } else if m.mic48.len() >= FRAME {
         for v in mic.iter_mut() {
-            *v = m.mic8k.pop_front().unwrap_or(0.0);
+            *v = m.mic48.pop_front().unwrap_or(0.0);
         }
     }
     let gain = if m.muted { 0.0 } else { m.mic_gain };
     for v in mic.iter_mut() {
         *v *= gain;
     }
+    m.mic_level = peak(&mic);
 
     // Each live line's caller, 20 ms.
-    let mut remote = [[0.0f32; PTIME_SAMPLES]; LINES];
+    let mut remote = vec![vec![0.0f32; FRAME]; LINES];
     for (i, slot) in m.lines.iter_mut().enumerate() {
         let Some(l) = slot.as_mut() else { continue };
         if !l.play {
             l.jitter.clear();
             l.primed = false;
+            l.level = 0.0;
             continue;
         }
         if !l.primed && l.jitter.len() >= JITTER_TARGET {
             l.primed = true;
         }
         if l.primed {
-            if l.jitter.len() < PTIME_SAMPLES {
+            if l.jitter.len() < FRAME {
                 l.primed = false; // ran dry: wait for a cushion again
             } else {
                 for v in remote[i].iter_mut() {
-                    *v = l.jitter.pop_front().unwrap_or(0) as f32 / 32768.0;
+                    *v = l.jitter.pop_front().unwrap_or(0.0);
                 }
             }
         }
+        l.level = peak(&remote[i]);
     }
 
     // Send to each line: the mic, plus the other conference members.
     let conf: Vec<bool> = m.lines.iter().map(|l| l.as_ref().is_some_and(|l| l.conf && l.play)).collect();
-    let mut speaker = [0.0f32; PTIME_SAMPLES];
-    let mut packet = Vec::with_capacity(12 + PTIME_SAMPLES);
-    let mut frame = [0i16; PTIME_SAMPLES];
+    let mut speaker = vec![0.0f32; FRAME];
+    let mut packet = Vec::with_capacity(12 + 1500);
+    let mut out8 = Vec::with_capacity(FRAME8);
+    let mut frame8 = [0i16; FRAME8];
+    let mut opus_buf = [0u8; 1275];
     for i in 0..LINES {
         let Some(l) = m.lines[i].as_mut() else { continue };
         if l.play {
@@ -440,7 +526,7 @@ pub fn mix_once(m: &mut Media, scratch48: &mut Vec<f32>) {
                 *s += r;
             }
         }
-        let mut out = mic;
+        let mut out = mic.clone();
         if conf[i] {
             for (j, r) in remote.iter().enumerate() {
                 if j != i && conf[j] {
@@ -450,18 +536,32 @@ pub fn mix_once(m: &mut Media, scratch48: &mut Vec<f32>) {
                 }
             }
         }
-        for (f, o) in frame.iter_mut().zip(out.iter()) {
-            *f = to_i16(*o);
+        for v in out.iter_mut() {
+            *v = v.clamp(-1.0, 1.0);
         }
-        if let Some(w) = l.recorder.as_mut() {
-            for (k, &f) in frame.iter().enumerate() {
-                let _ = w.write_sample(f);
-                let _ = w.write_sample(to_i16(remote[i][k]));
+        if let Some(r) = l.recorder.as_mut() {
+            let (mut a8, mut c8) = (Vec::with_capacity(FRAME8), Vec::with_capacity(FRAME8));
+            r.agent.process(&out, &mut a8);
+            r.caller.process(&remote[i], &mut c8);
+            for (a, c) in a8.iter().zip(c8.iter()) {
+                let _ = r.wav.write_sample(to_i16(*a));
+                let _ = r.wav.write_sample(to_i16(*c));
             }
         }
-        packet.clear();
+        let step = l.codec.frame_ts();
+        // G.711 needs 8 kHz even while not sending, so its filter keeps running smoothly.
+        let encoded8 = if let Coder::G711 { down, .. } = &mut l.coder {
+            out8.clear();
+            down.process(&out, &mut out8);
+            for (f, o) in frame8.iter_mut().zip(out8.iter()) {
+                *f = to_i16(*o);
+            }
+            true
+        } else {
+            false
+        };
         if !l.send {
-            l.ts = l.ts.wrapping_add(PTIME_SAMPLES as u32);
+            l.ts = l.ts.wrapping_add(step);
             l.marker = true;
             continue;
         }
@@ -474,7 +574,7 @@ pub fn mix_once(m: &mut Media, scratch48: &mut Vec<f32>) {
         if let (Some(d), Some(dpt)) = (l.dtmf.as_mut(), l.dtmf_pt) {
             d.tick += 1;
             let end = d.tick >= DTMF_TICKS;
-            let duration = (d.tick * PTIME_SAMPLES as u32).min(u16::MAX as u32) as u16;
+            let duration = (d.tick * step).min(u16::MAX as u32) as u16;
             let sends = if end { 3 } else { 1 };
             for _ in 0..sends {
                 packet.clear();
@@ -490,16 +590,24 @@ pub fn mix_once(m: &mut Media, scratch48: &mut Vec<f32>) {
                 l.dtmf = None;
                 l.dtmf_gap = DTMF_GAP_TICKS;
             }
-            l.ts = l.ts.wrapping_add(PTIME_SAMPLES as u32);
+            l.ts = l.ts.wrapping_add(step);
             continue;
         }
         l.dtmf_gap = l.dtmf_gap.saturating_sub(1);
-        rtp_header(&mut packet, l.marker, l.pt, l.seq, l.ts, l.ssrc);
-        g711::encode(l.pt, &frame, &mut packet);
+        packet.clear();
+        rtp_header(&mut packet, l.marker, l.codec.pt, l.seq, l.ts, l.ssrc);
+        match &mut l.coder {
+            Coder::G711 { .. } if encoded8 => g711::encode(l.codec.pt, &frame8, &mut packet),
+            Coder::Opus { enc, .. } => match enc.encode_float(&out, &mut opus_buf) {
+                Ok(n) => packet.extend_from_slice(&opus_buf[..n]),
+                Err(_) => continue,
+            },
+            _ => continue,
+        }
         let _ = l.socket.try_send_to(&packet, l.remote);
         l.marker = false;
         l.seq = l.seq.wrapping_add(1);
-        l.ts = l.ts.wrapping_add(PTIME_SAMPLES as u32);
+        l.ts = l.ts.wrapping_add(step);
         l.tx_packets += 1;
     }
 
@@ -510,15 +618,18 @@ pub fn mix_once(m: &mut Media, scratch48: &mut Vec<f32>) {
     }
     m.last_speaker.clear();
     m.last_speaker.extend_from_slice(&speaker);
-    let mut up = Vec::with_capacity(PTIME_SAMPLES * 6);
-    m.up.process(&speaker, &mut up);
     if let Some(p) = m.speaker.as_mut() {
-        for s in up {
+        for &s in &speaker {
             if p.push(s).is_err() {
                 break;
             }
         }
     }
+}
+
+/// Line `i` uses Opus (for the tests).
+pub fn is_opus(m: &Media, i: usize) -> bool {
+    m.lines[i].as_ref().is_some_and(|l| l.coder.is_opus())
 }
 
 #[cfg(test)]
@@ -534,5 +645,22 @@ mod tests {
         assert_eq!(pt, 8);
         assert_eq!(payload, &[1, 2, 3]);
         assert!(parse_rtp(&[0u8; 5]).is_none());
+    }
+
+    #[test]
+    fn opus_round_trips_a_tone() {
+        let mut c = Coder::new(Codec::OPUS);
+        let Coder::Opus { enc, dec } = &mut c else { panic!("Opus coder") };
+        let tone: Vec<f32> = (0..FRAME * 10).map(|i| 0.3 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin()).collect();
+        let mut out = vec![0.0f32; 5760];
+        let mut buf = [0u8; 1275];
+        let mut last = 0.0;
+        for chunk in tone.chunks(FRAME) {
+            let n = enc.encode_float(chunk, &mut buf).expect("encodes");
+            let got = dec.decode_float(&buf[..n], &mut out, false).expect("decodes");
+            assert_eq!(got, FRAME);
+            last = (out[..got].iter().map(|v| v * v).sum::<f32>() / got as f32).sqrt();
+        }
+        assert!(last > 0.15, "the tone comes back (rms {last})");
     }
 }

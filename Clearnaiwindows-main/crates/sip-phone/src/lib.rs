@@ -1,17 +1,20 @@
 //! ClearSpeak's built-in softphone.
 //!
 //! - SIP account (register with digest authentication, keep it registered), UDP or TCP.
-//! - Six lines: call, answer, decline, hang up, hold / resume, blind transfer, conference (mixed on this PC),
-//!   keypad tones (RFC 4733, or SIP INFO when the other side has no telephone-event), recording (stereo WAV:
-//!   left = agent, right = caller), mute, mic / speaker volume, do not disturb, auto answer, auto conference.
-//! - Audio: G.711 (PCMU / PCMA). The microphone comes from the engine after noise removal and accent conversion
-//!   ([`feed_mic`]); the callers go to the speaker ring the app gives with [`Phone::set_speaker`].
+//! - Six lines: call, answer, decline, hang up, hold / resume, blind and attended transfer ("talk first"), conference
+//!   (mixed on this PC), keypad tones (RFC 4733, or SIP INFO when the other side has no telephone-event), recording
+//!   (stereo WAV: left = agent, right = caller), mute, mic / speaker volume, do not disturb, auto answer, auto
+//!   conference.
+//! - Colleagues' status (busy lamp field: SUBSCRIBE to the dialog event of each watched extension).
+//! - Audio: Opus (48 kHz) or G.711 (PCMU / PCMA). The microphone comes from the engine after noise removal and accent
+//!   conversion ([`feed_mic`]); the callers go to the speaker ring the app gives with [`Phone::set_speaker`].
 //!
 //! [`Phone::start`] runs everything on its own small Tokio runtime thread; the app sends [`Command`]s and reads a
 //! [`Snapshot`] (both serde, so the engine can pass them to the window over its pipe).
 
 pub mod g711;
 pub mod media;
+pub mod presence;
 pub mod resample;
 pub mod sdp;
 mod core;
@@ -46,7 +49,7 @@ impl Transport {
 }
 
 /// The phone account. `server` empty = no registration (direct calls to `sip:user@host:port` only).
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Account {
     pub display_name: String,
@@ -57,8 +60,6 @@ pub struct Account {
     pub password: String,
     /// Registrar / domain, `host` or `host:port`.
     pub server: String,
-    /// Send everything through this proxy instead of `server` (optional, `host:port`).
-    pub outbound_proxy: String,
     pub transport: Transport,
     /// Local SIP port; 0 = any free port.
     pub local_port: u16,
@@ -66,12 +67,33 @@ pub struct Account {
     pub expires: u32,
     /// Use this local address instead of finding the one that reaches the server.
     pub local_ip: Option<IpAddr>,
+    /// Offer Opus (better sound) before G.711. On by default; off for a PBX that mishandles it.
+    pub opus: bool,
+}
+
+impl Default for Account {
+    fn default() -> Self {
+        Account {
+            display_name: String::new(),
+            user: String::new(),
+            auth_user: String::new(),
+            password: String::new(),
+            server: String::new(),
+            transport: Transport::Udp,
+            local_port: 0,
+            expires: 0,
+            local_ip: None,
+            opus: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Command {
     SignIn(Account),
     SignOut,
+    /// Sign in again now with the same account (the "Retry" on the offline banner).
+    Retry,
     /// Call `target` (an extension, a number, or user@host) on `line`.
     Dial { line: usize, target: String },
     Answer { line: usize },
@@ -82,6 +104,14 @@ pub enum Command {
     Focus { line: usize },
     /// Blind transfer of `line` to `target`.
     Transfer { line: usize, target: String },
+    /// Attended transfer, step 1 ("Talk first"): `line` goes on hold and `target` is called on a free line.
+    Consult { line: usize, target: String },
+    /// Attended transfer, step 2: hand the caller on `line` over to the colleague on its consultation line.
+    CompleteTransfer { line: usize },
+    /// Attended transfer called off: the consultation call ends and `line` comes back.
+    CancelConsult { line: usize },
+    /// Extensions whose status to show (busy lamp field). Replaces the list.
+    Watch(Vec<String>),
     Dtmf { line: usize, digit: char },
     /// Join every call (talking or on hold) into one conference.
     Conference,
@@ -135,6 +165,12 @@ pub struct LineSnap {
     pub recording: bool,
     /// Blind transfer sent, waiting for it to complete.
     pub transferring: bool,
+    /// This is the consultation call of an attended transfer of that line.
+    pub consult_of: Option<usize>,
+    /// "Opus" or "G.711 ..." while connected.
+    pub codec: String,
+    /// How loud the caller is now (0..1), for the waveform.
+    pub level: f32,
     pub rx_packets: u64,
     pub tx_packets: u64,
 }
@@ -143,7 +179,21 @@ pub struct LineSnap {
 pub enum Direction {
     Outgoing,
     Incoming,
+    /// Rang and nobody answered (the caller gave up).
     Missed,
+    /// Turned away: the agent declined it, or do not disturb was on.
+    Declined,
+}
+
+/// A watched colleague's phone.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Presence {
+    /// Not known yet, or the PBX does not tell.
+    #[default]
+    Unknown,
+    Available,
+    Ringing,
+    OnCall,
 }
 
 /// One finished call (newest first in [`Snapshot::history`]).
@@ -158,6 +208,9 @@ pub struct CallRecord {
     pub at_secs: u64,
     /// Talk time; 0 if never answered.
     pub secs: u32,
+    /// How long it rang before it was answered, declined or given up (incoming calls).
+    #[serde(default)]
+    pub ring_secs: u32,
     /// "Busy", "Declined", "Transferred to 1002", "No answer", a recording file...
     pub note: String,
 }
@@ -180,6 +233,10 @@ pub struct Snapshot {
     pub history: Vec<CallRecord>,
     /// Short messages for the display ("Busy", "Transfer failed"...), with a number so each is shown once.
     pub note: Option<(u64, String)>,
+    /// Watched extensions and their status, in the order asked for.
+    pub presence: Vec<(String, Presence)>,
+    /// How loud the agent is now (0..1).
+    pub mic_level: f32,
 }
 
 impl Snapshot {
@@ -189,6 +246,20 @@ impl Snapshot {
 
     pub fn talking(&self) -> bool {
         self.lines.iter().any(|l| l.state == LineState::Connected)
+    }
+
+    /// A call that rings on this phone and is not answered yet.
+    pub fn ringing_line(&self) -> Option<usize> {
+        self.lines.iter().position(|l| l.state == LineState::Ringing)
+    }
+
+    /// A call is on hold by us (and none is talking): the recording pauses.
+    pub fn all_held(&self) -> bool {
+        self.lines.iter().any(|l| l.state == LineState::Held) && !self.talking()
+    }
+
+    pub fn presence_of(&self, ext: &str) -> Presence {
+        self.presence.iter().find(|(e, _)| e == ext).map(|(_, p)| *p).unwrap_or_default()
     }
 }
 

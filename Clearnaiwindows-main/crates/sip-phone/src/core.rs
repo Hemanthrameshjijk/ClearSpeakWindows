@@ -2,10 +2,9 @@
 //! the results of slow SIP requests (INVITE, re-INVITE, REFER, REGISTER, run on their own tasks) all arrive as
 //! [`Internal`] messages, so the state is only ever changed in one place.
 
-use crate::g711::{PT_PCMA, PT_PCMU};
 use crate::media::{self, MediaRef};
-use crate::sdp::{self, Direction as SdpDir, PT_DTMF};
-use crate::{Account, CallRecord, Command, Direction, LineSnap, LineState, RegState, Snapshot, Transport, LINES};
+use crate::sdp::{self, Codec, Direction as SdpDir};
+use crate::{Account, CallRecord, Command, Direction, LineSnap, LineState, Presence, RegState, Snapshot, Transport, LINES};
 use rsipstack::dialog::authenticate::Credential;
 use rsipstack::dialog::dialog::{Dialog, DialogState, DialogStateSender, TerminatedReason, TransactionHandle};
 use rsipstack::dialog::dialog_layer::DialogLayer;
@@ -31,6 +30,8 @@ const HISTORY_MAX: usize = 50;
 const AUTO_ANSWER_AFTER: Duration = Duration::from_secs(1);
 const TRANSFER_WAIT: Duration = Duration::from_secs(8);
 const DEFAULT_EXPIRES: u32 = 300;
+/// Not signed in (no answer, or refused): try again this often (the offline banner says so).
+const REG_RETRY: Duration = Duration::from_secs(10);
 
 pub(crate) enum Internal {
     Cmd(Command),
@@ -41,6 +42,8 @@ pub(crate) enum Internal {
     ReferDone { line: usize, gen: u64, result: Result<(), String> },
     AutoAnswer { line: usize, gen: u64 },
     TransferTimeout { line: usize, gen: u64 },
+    /// A watched extension's status (from a NOTIFY, or Unknown when its subscription failed).
+    Presence { stack: u64, call_id: String, state: Presence },
 }
 
 #[derive(Default)]
@@ -53,6 +56,15 @@ struct Line {
     remote_name: String,
     incoming: bool,
     ringing: bool,
+    /// Incoming: when it started ringing here.
+    rang: Option<Instant>,
+    ring_secs: u32,
+    /// The agent turned it away (decline, or do not disturb).
+    declined: bool,
+    /// Attended transfer: this call consults a colleague about the caller on that line.
+    consult_of: Option<usize>,
+    /// Outgoing: the address called (Refer-To of an attended transfer).
+    target: Option<Uri>,
     answered: Option<Instant>,
     local_hold: bool,
     /// The direction the other side last offered (their hold).
@@ -65,7 +77,7 @@ struct Line {
     /// Bound RTP socket waiting for the answer.
     rtp: Option<tokio::net::UdpSocket>,
     local: Option<sdp::Local>,
-    codec: u8,
+    codec: Codec,
     dtmf_pt: Option<u8>,
     media_on: bool,
     recording: bool,
@@ -132,6 +144,38 @@ pub(crate) struct Core {
     history: Vec<CallRecord>,
     next_record: u64,
     note: Option<(u64, String)>,
+    /// Watched extensions (busy lamp field), their status, and the Call-ID of each subscription.
+    watch: Vec<String>,
+    presence: Vec<(String, Presence)>,
+    watch_calls: Vec<(String, String)>,
+    watch_cancel: Option<CancellationToken>,
+    /// The account last signed in with (for Retry), until signing out.
+    account: Option<Account>,
+}
+
+/// The telephone-event list for an SDP built for `codec`.
+fn dtmf_list(codec: Codec, pt: Option<u8>) -> Vec<(u8, u32)> {
+    pt.map(|p| vec![(p, codec.clock())]).unwrap_or_default()
+}
+
+/// Percent-encodes a value for a SIP URI header (the Replaces of an attended transfer).
+fn uri_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Refer-To of an attended transfer: the colleague's address, with a Replaces naming our consultation call with them
+/// (RFC 3891), so their phone swaps our call for the caller's without ringing again.
+fn replaces_refer_to(target: &Uri, consult: &DialogId) -> String {
+    let replaces = format!("{};to-tag={};from-tag={}", consult.call_id, consult.remote_tag, consult.local_tag);
+    format!("<{target}?Replaces={}>", uri_escape(&replaces))
 }
 
 fn now_secs() -> u64 {
@@ -221,9 +265,27 @@ fn sdp_header() -> Vec<Header> {
     vec![Header::ContentType("application/sdp".into())]
 }
 
-async fn incoming_loop(dialogs: Arc<DialogLayer>, mut incoming: TransactionReceiver, state_tx: DialogStateSender, contact: Uri) {
+async fn incoming_loop(
+    dialogs: Arc<DialogLayer>,
+    mut incoming: TransactionReceiver,
+    state_tx: DialogStateSender,
+    contact: Uri,
+    core: UnboundedSender<Internal>,
+    stack: u64,
+) {
     while let Some(mut tx) = incoming.recv().await {
         let has_tag = tx.original.to_header().ok().and_then(|h| h.tag().ok().flatten()).is_some();
+        // A watched colleague's status: not part of any call.
+        if tx.original.method == Method::Notify && dialogs.match_dialog(&tx).is_none() {
+            let event = tx.original.headers.iter().find_map(|h| if let Header::Event(e) = h { Some(e.to_string()) } else { None }).unwrap_or_default();
+            if event.to_ascii_lowercase().contains("dialog") {
+                let call_id = tx.original.call_id_header().map(|c| c.value().to_string()).unwrap_or_default();
+                let body = String::from_utf8_lossy(&tx.original.body).to_string();
+                let _ = tx.reply(StatusCode::OK).await;
+                let _ = core.send(Internal::Presence { stack, call_id, state: crate::presence::parse_dialog_info(&body) });
+                continue;
+            }
+        }
         if has_tag {
             match dialogs.match_dialog(&tx) {
                 Some(mut d) => {
@@ -273,12 +335,12 @@ async fn reg_loop(inner: EndpointInnerRef, registrar: Uri, cred: Credential, exp
             Ok(resp) => {
                 failures += 1;
                 let _ = tx.send(Internal::Registered { stack, result: Err(status_text(&resp.status_code)) });
-                backoff_interval(failures)
+                backoff_interval(failures).min(REG_RETRY)
             }
             Err(e) => {
                 failures += 1;
                 let _ = tx.send(Internal::Registered { stack, result: Err(format!("No answer from the server ({e})")) });
-                backoff_interval(failures)
+                backoff_interval(failures).min(REG_RETRY)
             }
         };
         tokio::select! {
@@ -310,6 +372,11 @@ impl Core {
             history: Vec::new(),
             next_record: 1,
             note: None,
+            watch: Vec::new(),
+            presence: Vec::new(),
+            watch_calls: Vec::new(),
+            watch_cancel: None,
+            account: None,
         }
     }
 
@@ -355,11 +422,15 @@ impl Core {
                     conf: l.conf,
                     recording: l.recording,
                     transferring: l.transferring,
+                    consult_of: l.consult_of,
+                    codec: if l.media_on { l.codec.name().to_string() } else { String::new() },
+                    level: st.level,
                     rx_packets: st.rx_packets,
                     tx_packets: st.tx_packets,
                 }
             })
             .collect();
+        let mic_level = m.mic_level;
         drop(m);
         let s = Snapshot {
             reg: self.reg,
@@ -374,6 +445,8 @@ impl Core {
             speaker_gain: self.speaker_gain,
             history: self.history.clone(),
             note: self.note.clone(),
+            presence: self.presence.clone(),
+            mic_level,
         };
         *self.snap.lock().unwrap_or_else(|e| e.into_inner()) = s;
     }
@@ -416,9 +489,11 @@ impl Core {
                 match answer.as_deref().and_then(sdp::parse) {
                     Some(r) => {
                         let l = &self.lines[line];
-                        let codec = if r.codecs.contains(&l.codec) { l.codec } else { r.codec().unwrap_or(l.codec) };
-                        media::update_remote(&self.media, line, r.addr, codec, r.dtmf.or(l.dtmf_pt));
+                        let codec = r.keep_or_pick(l.codec);
+                        let dtmf = r.dtmf_for(codec).or(l.dtmf_pt);
+                        media::update_remote(&self.media, line, r.addr, codec, dtmf);
                         self.lines[line].codec = codec;
+                        self.lines[line].dtmf_pt = dtmf;
                     }
                     None => self.say(format!("Line {}: the other side did not confirm the hold", line + 1)),
                 }
@@ -450,23 +525,64 @@ impl Core {
             }
             Internal::TransferTimeout { line, gen } => {
                 if self.lines[line].gen == gen && self.lines[line].transferring {
-                    let to = self.lines[line].transfer_to.clone();
-                    self.hangup(line, Some(format!("Transferred to {to}")));
+                    self.transfer_succeeded(line);
+                }
+            }
+            Internal::Presence { stack, call_id, state } => {
+                if !self.stack.as_ref().is_some_and(|s| s.gen == stack) {
+                    return;
+                }
+                let Some(ext) = self.watch_calls.iter().find(|(c, _)| *c == call_id).map(|(_, e)| e.clone()) else { return };
+                if let Some(p) = self.presence.iter_mut().find(|(e, _)| *e == ext) {
+                    p.1 = state;
                 }
             }
         }
     }
 
+    /// The transfer of `line` went through: the call (and its consultation call, if any) ends here.
+    fn transfer_succeeded(&mut self, line: usize) {
+        let to = self.lines[line].transfer_to.clone();
+        if let Some(c) = (0..LINES).find(|&j| self.lines[j].consult_of == Some(line)) {
+            self.lines[c].consult_of = None;
+            self.hangup(c, Some(format!("Handed the caller to {to}")));
+        }
+        self.hangup(line, Some(format!("Transferred to {to}")));
+    }
+
     async fn command(&mut self, c: Command) {
         match c {
             Command::SignIn(account) => self.sign_in(account).await,
-            Command::SignOut => self.sign_out().await,
-            Command::Dial { line, target } if line < LINES => self.dial(line, target).await,
+            Command::SignOut => {
+                self.sign_out().await;
+                self.account = None;
+            }
+            Command::Retry => {
+                if let Some(account) = self.account.clone() {
+                    if !self.lines.iter().any(|l| l.state != LineState::Idle) {
+                        self.sign_in(account).await;
+                    }
+                }
+            }
+            Command::Dial { line, target } if line < LINES => {
+                self.dial(line, target).await;
+            }
             Command::Answer { line } if line < LINES => self.answer(line).await,
             Command::Hangup { line } if line < LINES => self.hangup(line, None),
             Command::Hold { line, on } if line < LINES => self.hold(line, on),
             Command::Focus { line } if line < LINES => self.focus(line),
             Command::Transfer { line, target } if line < LINES => self.transfer(line, target),
+            Command::Consult { line, target } if line < LINES => self.consult(line, target).await,
+            Command::CompleteTransfer { line } if line < LINES => self.complete_transfer(line),
+            Command::CancelConsult { line } if line < LINES => self.cancel_consult(line),
+            Command::Watch(list) => {
+                let mut list: Vec<String> = list.into_iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect();
+                list.dedup();
+                if list != self.watch {
+                    self.watch = list;
+                    self.start_watch();
+                }
+            }
             Command::Dtmf { line, digit } if line < LINES => self.dtmf(line, digit),
             Command::Conference => self.conference(),
             Command::Record { line, on } if line < LINES => self.record(line, on),
@@ -497,6 +613,7 @@ impl Core {
         if self.stack.is_some() {
             self.sign_out().await;
         }
+        self.account = Some(account.clone());
         self.reg = RegState::SigningIn;
         self.reg_text = "Signing in\u{2026}".into();
         self.publish();
@@ -580,7 +697,7 @@ impl Core {
         tokio::spawn(async move {
             let _ = endpoint.serve().await;
         });
-        tokio::spawn(incoming_loop(dialogs.clone(), incoming, state_tx.clone(), contact.clone()));
+        tokio::spawn(incoming_loop(dialogs.clone(), incoming, state_tx.clone(), contact.clone(), self.tx.clone(), gen));
         let tx = self.tx.clone();
         tokio::spawn(async move {
             while let Some(s) = state_rx.recv().await {
@@ -608,7 +725,39 @@ impl Core {
             registrar,
             account,
         });
+        self.start_watch();
         Ok(())
+    }
+
+    /// (Re)subscribes to every watched extension on the current account.
+    fn start_watch(&mut self) {
+        if let Some(c) = self.watch_cancel.take() {
+            c.cancel();
+        }
+        let old = std::mem::take(&mut self.presence);
+        self.presence = self.watch.iter().map(|e| (e.clone(), old.iter().find(|(o, _)| o == e).map(|(_, p)| *p).unwrap_or_default())).collect();
+        self.watch_calls.clear();
+        let Some(s) = self.stack.as_ref() else { return };
+        if s.registrar.is_none() {
+            return; // no PBX to ask
+        }
+        let cancel = s.cancel.child_token();
+        for ext in &self.watch {
+            let Ok(target) = s.target_uri(ext) else { continue };
+            let call_id = format!("blf-{:x}-{}", random_u64(), ext.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
+            self.watch_calls.push((call_id.clone(), ext.clone()));
+            let sub = crate::presence::Sub {
+                inner: s.inner.clone(),
+                aor: s.aor.clone(),
+                contact: s.contact.clone(),
+                credential: s.credential.clone(),
+                target,
+                call_id,
+                stack: s.gen,
+            };
+            tokio::spawn(crate::presence::watch_loop(sub, cancel.clone(), self.tx.clone()));
+        }
+        self.watch_cancel = Some(cancel);
     }
 
     async fn sign_out(&mut self) {
@@ -616,6 +765,14 @@ impl Core {
             if self.lines[i].state != LineState::Idle {
                 self.hangup(i, Some("Signed out".into()));
             }
+        }
+        if let Some(c) = self.watch_cancel.take() {
+            c.cancel();
+            // Let the unsubscribes leave before the transport closes.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        for p in self.presence.iter_mut() {
+            p.1 = Presence::Unknown;
         }
         if let Some(s) = self.stack.take() {
             if let Some(r) = s.registrar.clone() {
@@ -641,35 +798,36 @@ impl Core {
         Ok((socket, sdp::Local { ip, port, session_id: random_u64(), version: 1 }))
     }
 
-    async fn dial(&mut self, i: usize, target: String) {
+    /// Calls `target` on line `i`; false when it could not even start.
+    async fn dial(&mut self, i: usize, target: String) -> bool {
         if self.lines[i].state != LineState::Idle {
             self.say(format!("Line {} is busy", i + 1));
-            return;
+            return false;
         }
         let Some(stack) = self.stack.as_ref() else {
             self.say("Sign in first (Account)");
-            return;
+            return false;
         };
         let uri = match stack.target_uri(&target) {
             Ok(u) => u,
             Err(e) => {
                 self.say(e);
-                return;
+                return false;
             }
         };
         let (socket, local) = match self.bind_rtp().await {
             Ok(v) => v,
             Err(e) => {
                 self.say(e);
-                return;
+                return false;
             }
         };
         let stack = self.stack.as_ref().expect("checked above");
-        let offer = sdp::build(&local, &[PT_PCMU, PT_PCMA], Some(PT_DTMF), SdpDir::SendRecv);
+        let offer = sdp::build(&local, &sdp::offer_codecs(stack.account.opus), &sdp::OFFER_DTMF, SdpDir::SendRecv);
         let display = stack.account.display_name.trim().to_string();
         let opt = InviteOption {
             caller: stack.aor.clone(),
-            callee: uri,
+            callee: uri.clone(),
             contact: stack.contact.clone(),
             credential: Some(stack.credential.clone()),
             offer: Some(offer.into_bytes()),
@@ -681,7 +839,7 @@ impl Core {
             Ok(v) => v,
             Err(e) => {
                 self.say(format!("Call failed: {e}"));
-                return;
+                return false;
             }
         };
         self.hold_others(i);
@@ -692,6 +850,7 @@ impl Core {
             call_id: dialog.id().call_id.clone(),
             dialog: Some(dialog),
             remote: target.trim().to_string(),
+            target: Some(uri),
             rtp: Some(socket),
             local: Some(local),
             ..Default::default()
@@ -705,6 +864,7 @@ impl Core {
             };
             let _ = tx.send(Internal::InviteDone { line: i, gen, result });
         });
+        true
     }
 
     fn apply_media_flags(&mut self, i: usize) {
@@ -731,20 +891,21 @@ impl Core {
                     self.hangup(i, Some("No common voice format".into()));
                     return;
                 };
-                let codec = r.codec().unwrap_or(PT_PCMU);
+                let codec = r.codec().unwrap_or(Codec::PCMU);
+                let dtmf = r.dtmf_for(codec);
                 let l = &mut self.lines[i];
                 l.call_id = id.call_id.clone();
                 l.state = LineState::Connected;
                 l.ringing = false;
                 l.answered = Some(Instant::now());
                 l.codec = codec;
-                l.dtmf_pt = r.dtmf;
+                l.dtmf_pt = dtmf;
                 l.remote_offer_dir = r.direction;
                 if l.media_on {
-                    media::update_remote(&self.media, i, r.addr, codec, r.dtmf);
+                    media::update_remote(&self.media, i, r.addr, codec, dtmf);
                 } else if let Some(sock) = l.rtp.take() {
                     l.media_on = true;
-                    media::start_line(&self.media, i, sock, r.addr, codec, r.dtmf);
+                    media::start_line(&self.media, i, sock, r.addr, codec, dtmf);
                 }
                 self.apply_media_flags(i);
             }
@@ -760,17 +921,18 @@ impl Core {
         let offer = sdp::parse(&String::from_utf8_lossy(req.body()));
         if self.dnd {
             let _ = d.reject(Some(StatusCode::BusyHere), Some("Do Not Disturb".into()));
-            self.add_history(number, name, Direction::Missed, 0, "Do not disturb".into());
+            self.add_history(number, name, Direction::Declined, 0, 0, "DND was on".into());
             return;
         }
         let Some(i) = self.lines.iter().position(|l| l.state == LineState::Idle) else {
             let _ = d.reject(Some(StatusCode::BusyHere), None);
-            self.add_history(number, name, Direction::Missed, 0, "All lines busy".into());
+            self.add_history(number, name, Direction::Missed, 0, 0, "All lines busy".into());
             return;
         };
-        let Some(offer) = offer.filter(|o| o.codec().is_some()) else {
+        let opus = self.account.as_ref().is_none_or(|a| a.opus);
+        let Some(offer) = offer.filter(|o| o.pick(opus).is_some()) else {
             let _ = d.reject(Some(StatusCode::NotAcceptableHere), None);
-            self.add_history(number, name, Direction::Missed, 0, "No common voice format".into());
+            self.add_history(number, name, Direction::Missed, 0, 0, "No common voice format".into());
             return;
         };
         let _ = d.ringing(None, None);
@@ -784,6 +946,7 @@ impl Core {
             remote: number,
             remote_name: name,
             incoming: true,
+            rang: Some(Instant::now()),
             offer: Some(offer),
             ..Default::default()
         };
@@ -809,9 +972,11 @@ impl Core {
                 return;
             }
         };
-        let codec = offer.codec().unwrap_or(PT_PCMU);
+        let opus = self.account.as_ref().is_none_or(|a| a.opus);
+        let codec = offer.pick(opus).unwrap_or(Codec::PCMU);
+        let dtmf = offer.dtmf_for(codec);
         let dir = offer.direction.answer_to(false);
-        let body = sdp::build(&local, &[codec], offer.dtmf, dir);
+        let body = sdp::build(&local, &[codec], &dtmf_list(codec, dtmf), dir);
         if let Err(e) = d.accept(Some(sdp_header()), Some(body.into_bytes())) {
             self.end_line(i, Some(format!("Could not answer: {e}")));
             return;
@@ -824,12 +989,13 @@ impl Core {
         let l = &mut self.lines[i];
         l.state = LineState::Connected;
         l.answered = Some(Instant::now());
+        l.ring_secs = l.rang.map(|t| t.elapsed().as_secs() as u32).unwrap_or(0);
         l.codec = codec;
-        l.dtmf_pt = offer.dtmf;
+        l.dtmf_pt = dtmf;
         l.remote_offer_dir = offer.direction;
         l.local = Some(local);
         l.media_on = true;
-        media::start_line(&self.media, i, socket, offer.addr, codec, offer.dtmf);
+        media::start_line(&self.media, i, socket, offer.addr, codec, dtmf);
         self.apply_media_flags(i);
         if join {
             self.conference();
@@ -838,17 +1004,18 @@ impl Core {
 
     /// Ends the call on line `i` (BYE / CANCEL / decline) and writes it to the history.
     fn hangup(&mut self, i: usize, note: Option<String>) {
-        let l = &self.lines[i];
-        let Some(d) = l.dialog.clone() else {
-            if l.state != LineState::Idle {
+        let state = self.lines[i].state;
+        let Some(d) = self.lines[i].dialog.clone() else {
+            if state != LineState::Idle {
                 self.end_line(i, note);
             }
             return;
         };
-        match l.state {
+        match state {
             LineState::Idle => return,
             LineState::Ringing => {
                 let _ = d.reject(Some(StatusCode::BusyHere), Some("Declined".into()));
+                self.lines[i].declined = true;
             }
             _ => {
                 tokio::spawn(async move {
@@ -856,8 +1023,7 @@ impl Core {
                 });
             }
         }
-        let note = note.or_else(|| match l.state {
-            LineState::Ringing => Some("Declined".into()),
+        let note = note.or_else(|| match state {
             LineState::Calling => Some("Cancelled".into()),
             _ => None,
         });
@@ -876,10 +1042,12 @@ impl Core {
             s.dialogs.remove_dialog(&d.id());
         }
         let direction = match (l.incoming, l.answered) {
+            (true, None) if l.declined => Direction::Declined,
             (true, None) => Direction::Missed,
             (true, Some(_)) => Direction::Incoming,
             (false, _) => Direction::Outgoing,
         };
+        let ring_secs = if l.answered.is_some() { l.ring_secs } else { l.rang.map(|t| t.elapsed().as_secs() as u32).unwrap_or(0) };
         let secs = l.answered.map(|t| t.elapsed().as_secs() as u32).unwrap_or(0);
         let mut note = note.unwrap_or_default();
         if let Some(p) = rec {
@@ -889,19 +1057,31 @@ impl Core {
         if !note.is_empty() && l.answered.is_none() && !l.incoming {
             self.say(format!("Line {}: {note}", i + 1));
         }
-        self.add_history(l.remote, l.remote_name, direction, secs, note);
+        self.add_history(l.remote, l.remote_name, direction, secs, ring_secs, note);
         if l.conf && self.lines.iter().filter(|x| x.conf).count() < 2 {
             for j in 0..LINES {
                 self.lines[j].conf = false;
                 self.apply_media_flags(j);
             }
         }
+        // A consultation call that ended without the transfer: back to the caller.
+        if let Some(orig) = l.consult_of {
+            if self.lines[orig].state == LineState::Held && !self.lines.iter().any(|x| x.state == LineState::Connected) {
+                self.hold(orig, false);
+            }
+        }
+        // The caller of an attended transfer left: the consultation becomes an ordinary call.
+        for j in 0..LINES {
+            if self.lines[j].consult_of == Some(i) {
+                self.lines[j].consult_of = None;
+            }
+        }
     }
 
-    fn add_history(&mut self, number: String, name: String, direction: Direction, secs: u32, note: String) {
+    fn add_history(&mut self, number: String, name: String, direction: Direction, secs: u32, ring_secs: u32, note: String) {
         let id = self.next_record;
         self.next_record += 1;
-        self.history.insert(0, CallRecord { id, number, name, direction, at_secs: now_secs(), secs, note });
+        self.history.insert(0, CallRecord { id, number, name, direction, at_secs: now_secs(), secs, ring_secs, note });
         self.history.truncate(HISTORY_MAX);
     }
 
@@ -915,7 +1095,7 @@ impl Core {
             (false, true) => SdpDir::RecvOnly,
             (false, false) => SdpDir::SendRecv,
         };
-        let body = sdp::build(local, &[l.codec], l.dtmf_pt.or(Some(PT_DTMF)), dir);
+        let body = sdp::build(local, &[l.codec], &dtmf_list(l.codec, l.dtmf_pt), dir);
         let (tx, gen) = (self.tx.clone(), l.gen);
         tokio::spawn(async move {
             let answer = match d.reinvite(Some(sdp_header()), Some(body.into_bytes())).await {
@@ -1002,6 +1182,69 @@ impl Core {
         });
     }
 
+    /// "Talk first": the caller on `i` waits on hold while `target` is called on a free line.
+    async fn consult(&mut self, i: usize, target: String) {
+        if !matches!(self.lines[i].state, LineState::Connected | LineState::Held) {
+            self.say("Transfer works during a call");
+            return;
+        }
+        if let Some(c) = (0..LINES).find(|&j| self.lines[j].consult_of == Some(i)) {
+            self.say(format!("Already talking to {} about this caller", self.lines[c].remote));
+            return;
+        }
+        let Some(free) = self.lines.iter().position(|l| l.state == LineState::Idle) else {
+            self.say("No free line for the consultation call");
+            return;
+        };
+        if self.lines[i].state == LineState::Connected {
+            self.hold(i, true);
+        }
+        if self.dial(free, target).await {
+            self.lines[free].consult_of = Some(i);
+        }
+    }
+
+    /// Hands the caller on `i` to the colleague on its consultation line (REFER with Replaces).
+    fn complete_transfer(&mut self, i: usize) {
+        let Some(c) = (0..LINES).find(|&j| self.lines[j].consult_of == Some(i)) else {
+            self.say("Call the colleague first (Talk first)");
+            return;
+        };
+        if !matches!(self.lines[c].state, LineState::Connected | LineState::Held) {
+            self.say("Wait until the colleague answers, or use Transfer now");
+            return;
+        }
+        let (Some(cd), Some(target), Some(d)) = (self.lines[c].dialog.as_ref(), self.lines[c].target.clone(), self.lines[i].dialog.clone()) else {
+            return;
+        };
+        let refer_to = replaces_refer_to(&target, &cd.id());
+        let to = self.lines[c].remote.clone();
+        let l = &mut self.lines[i];
+        l.transferring = true;
+        l.transfer_to = to;
+        let (tx, gen) = (self.tx.clone(), l.gen);
+        tokio::spawn(async move {
+            let result = match d.refer(rsip::ReferTo::new(refer_to), None, None).await {
+                Ok(Some(resp)) if resp.status_code.kind() == StatusCodeKind::Successful => Ok(()),
+                Ok(Some(resp)) => Err(status_text(&resp.status_code)),
+                Ok(None) => Err("the call is not connected".into()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(Internal::ReferDone { line: i, gen, result });
+        });
+    }
+
+    /// The colleague cannot take the call: end the consultation and go back to the caller on `i`.
+    fn cancel_consult(&mut self, i: usize) {
+        if let Some(c) = (0..LINES).find(|&j| self.lines[j].consult_of == Some(i)) {
+            self.lines[c].consult_of = None;
+            self.hangup(c, Some("Consultation ended".into()));
+        }
+        if self.lines[i].state == LineState::Held {
+            self.focus(i);
+        }
+    }
+
     fn dtmf(&mut self, i: usize, digit: char) {
         if self.lines[i].state != LineState::Connected {
             return;
@@ -1067,10 +1310,10 @@ impl Core {
                 if !self.lines[i].media_on {
                     if let Some(r) = sdp::parse(&body).filter(|r| r.codec().is_some()) {
                         if let Some(sock) = self.lines[i].rtp.take() {
-                            let codec = r.codec().unwrap_or(PT_PCMU);
+                            let codec = r.codec().unwrap_or(Codec::PCMU);
                             self.lines[i].media_on = true;
                             self.lines[i].codec = codec;
-                            media::start_line(&self.media, i, sock, r.addr, codec, r.dtmf);
+                            media::start_line(&self.media, i, sock, r.addr, codec, r.dtmf_for(codec));
                             let mut m = self.media();
                             if let Some(lm) = m.line(i) {
                                 lm.send = false;
@@ -1113,10 +1356,7 @@ impl Core {
                 let body = String::from_utf8_lossy(&req.body).to_string();
                 let code: Option<u16> = body.split_whitespace().nth(1).and_then(|c| c.parse().ok());
                 match code {
-                    Some(200..=299) => {
-                        let to = self.lines[i].transfer_to.clone();
-                        self.hangup(i, Some(format!("Transferred to {to}")));
-                    }
+                    Some(200..=299) => self.transfer_succeeded(i),
                     Some(300..=699) => {
                         self.lines[i].transferring = false;
                         self.say(format!("Transfer failed ({})", code.unwrap_or(0)));
@@ -1147,9 +1387,9 @@ impl Core {
         let body = String::from_utf8_lossy(&req.body).to_string();
         if let Some(r) = sdp::parse(&body) {
             let l = &mut self.lines[i];
-            let codec = if r.codecs.contains(&l.codec) { l.codec } else { r.codec().unwrap_or(l.codec) };
+            let codec = r.keep_or_pick(l.codec);
             l.codec = codec;
-            l.dtmf_pt = r.dtmf.or(l.dtmf_pt);
+            l.dtmf_pt = r.dtmf_for(codec).or(l.dtmf_pt);
             let was_held = l.remote_offer_dir != SdpDir::SendRecv;
             l.remote_offer_dir = r.direction;
             let now_held = r.direction != SdpDir::SendRecv;
@@ -1167,7 +1407,7 @@ impl Core {
             return;
         };
         local.version += 1;
-        let answer = sdp::build(local, &[l.codec], l.dtmf_pt, dir);
+        let answer = sdp::build(local, &[l.codec], &dtmf_list(l.codec, l.dtmf_pt), dir);
         let _ = handle.respond(StatusCode::OK, Some(sdp_header()), Some(answer.into_bytes())).await;
     }
 }
@@ -1181,6 +1421,13 @@ mod tests {
         let raw = "INVITE sip:1001@10.0.0.9 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.5:5060;branch=z9hG4bK1\r\nFrom: \"Front Desk\" <sip:2002@10.0.0.5>;tag=a1\r\nTo: <sip:1001@10.0.0.9>\r\nCall-ID: x1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
         let req = rsip::Request::try_from(raw).expect("parses");
         assert_eq!(identity(&req), ("2002".to_string(), "Front Desk".to_string()));
+    }
+
+    #[test]
+    fn replaces_names_the_consultation_call() {
+        let target = Uri::try_from("sip:2001@pbx.example").unwrap();
+        let id = DialogId { call_id: "abc@10.0.0.5".into(), local_tag: "me1".into(), remote_tag: "them2".into() };
+        assert_eq!(replaces_refer_to(&target, &id), "<sip:2001@pbx.example?Replaces=abc%4010.0.0.5%3Bto-tag%3Dthem2%3Bfrom-tag%3Dme1>");
     }
 
     #[test]
