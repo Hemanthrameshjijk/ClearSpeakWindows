@@ -241,6 +241,7 @@ fn apply_observed(handles: &EngineHandles, hush: &Option<Arc<AtomicBool>>, bpo: 
         *live.recording.lock().unwrap() = st.recording.clone();
         *live.record_signal.lock().unwrap() = st.record_signal.clone();
         *live.server.lock().unwrap() = st.server.clone();
+        *live.phone.lock().unwrap() = st.phone.clone();
     }
     shared::counters_from_array(&handles.speaker_counters, &st.speaker_counters);
     let ex = &handles.exposure;

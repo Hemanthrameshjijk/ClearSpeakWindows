@@ -756,6 +756,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sip-phone",
  "studio-dsp",
  "tray-icon",
  "tse-engine",

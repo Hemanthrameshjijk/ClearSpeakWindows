@@ -171,6 +171,8 @@ struct Host {
     recording: Mutex<Option<ipc::RecordingWire>>,
     /// One line about how calls are being found (Call recording tab).
     record_signal: Mutex<String>,
+    /// The built-in phone (`None` if it could not start).
+    phone: Option<Arc<sip_phone::Phone>>,
 }
 
 /// Automatic call recording, once a second on the engine's tick thread: asks `call_session` what to do and does it
@@ -607,6 +609,7 @@ impl Host {
             }),
             record_signal: self.record_signal.lock().unwrap().clone(),
             server: crate::server_link::live(),
+            phone: self.phone.as_ref().map(|p| p.snapshot()).unwrap_or_default(),
         }
     }
 
@@ -688,6 +691,12 @@ impl Host {
                 crate::log_info!("[action] quit");
                 self.quit()
             }
+            ClientMsg::Phone(c) => {
+                crate::log_info!("[phone] {}", crate::phone_host::log_line(&c));
+                if let Some(p) = self.phone.as_ref() {
+                    p.send(c);
+                }
+            }
         }
     }
 
@@ -697,6 +706,11 @@ impl Host {
         crate::server_link::outbox::add("status", crate::server_link::events::error("engine.stop", "ClearSpeak was closed"));
         // A call being recorded: finish its file so it plays to the end.
         self.handles.recorder.stop_and_wait(Duration::from_secs(2));
+        // Phone calls end with a BYE and the account signs out, so the phone server does not keep ringing this PC.
+        if let Some(p) = self.phone.as_ref() {
+            p.send(sip_phone::Command::SignOut);
+            thread::sleep(Duration::from_millis(800));
+        }
         for w in self.writers.lock().unwrap().iter() {
             let _ = send(w, &ServerMsg::Shutdown);
         }
@@ -1171,7 +1185,14 @@ pub fn run_engine() {
         cpu_tenths: AtomicU32::new(u32::MAX),
         recording: Mutex::new(None),
         record_signal: Mutex::new(String::new()),
+        phone: crate::phone_host::start(),
     });
+
+    // The built-in phone: saved account, callers to the speaker, accent on for calls.
+    if let Some(phone) = host.phone.clone() {
+        let h2 = host.clone();
+        crate::phone_host::spawn_worker(phone, host.handles.clone(), move || h2.settings.lock().unwrap_or_else(|p| p.into_inner()).clone());
+    }
 
     // Accent voice "Auto": male / female detection picks the matching voice (see `voice_auto`).
     {

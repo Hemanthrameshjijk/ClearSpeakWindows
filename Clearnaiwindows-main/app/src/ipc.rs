@@ -175,6 +175,9 @@ pub struct Status {
     /// The Admin Server's say (policy, messages, live listen, update). All defaults without a server.
     #[serde(default)]
     pub server: ServerWire,
+    /// The built-in phone: account, lines, history.
+    #[serde(default)]
+    pub phone: sip_phone::Snapshot,
 }
 
 /// What the window shows about the Admin Server (`server_link`).
@@ -282,6 +285,9 @@ pub enum ClientMsg {
     SetMyVoice(Vec<f32>),
     /// Quit the engine (and so the whole app).
     Quit,
+    /// The Phone tab: a button press for the built-in phone (it runs in the engine, so calls go on with the window
+    /// closed).
+    Phone(sip_phone::Command),
 }
 
 /// Writes one message as a JSON line and flushes.

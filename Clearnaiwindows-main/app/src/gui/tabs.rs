@@ -582,10 +582,11 @@ fn page_action(state: &MainState) -> Element<'_, Message> {
     let t = style::tokens_for(dark);
     match state.tab {
         Tab::Home => status_dot_label("System ready", t.success, t.muted_strong),
-        Tab::Phone => match state.phone.account.reg {
-            super::phone::Registration::SignedIn => status_dot_label("Signed in", t.success, t.muted_strong),
-            super::phone::Registration::SigningIn(_) => status_dot_label("Signing in\u{2026}", t.warning, t.muted_strong),
-            super::phone::Registration::SignedOut => status_dot_label("Not signed in", t.line_strong, t.muted_strong),
+        Tab::Phone => match state.phone.snap.reg {
+            sip_phone::RegState::On => status_dot_label("Signed in", t.success, t.muted_strong),
+            sip_phone::RegState::SigningIn => status_dot_label("Signing in\u{2026}", t.warning, t.muted_strong),
+            sip_phone::RegState::Failed => status_dot_label("Not signed in", t.danger, t.muted_strong),
+            sip_phone::RegState::Off => status_dot_label("Not signed in", t.line_strong, t.muted_strong),
         },
         Tab::Microphone => {
             let (label, kind) = match current_chip(state) {

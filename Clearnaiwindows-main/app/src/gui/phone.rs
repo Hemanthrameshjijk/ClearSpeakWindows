@@ -1,77 +1,18 @@
-//! The Phone page: a softphone screen inside ClearSpeak. Six lines, dial pad, call / answer / hang up, hold,
-//! transfer, record, conference, flash, redial, auto answer, auto conference, do not disturb, mute, speakerphone,
-//! mic and speaker volume, call history, contacts and the phone (SIP) account.
+//! The Phone page: ClearSpeak's built-in softphone. Six lines, dial pad, call / answer / hang up, hold, transfer,
+//! record, conference, flash, redial, auto answer, auto conference, do not disturb, mute, mic and speaker volume,
+//! call history, contacts and the phone (SIP) account.
 //!
-//! SCREEN ONLY for now: nothing here talks to a phone server. Calls are acted out on a timer (Calling -> Connected
-//! after two seconds, "Test incoming call" rings a fictional number) so every button can be tried. The SIP engine
-//! (plan: baresip in a `sip-phone` crate) plugs in behind `PhoneUi` later; the page then shows real calls.
+//! The phone itself runs in the engine (`phone_host`, crate `sip_phone`), so calls go on with this window closed.
+//! This page sends it commands (`ClientMsg::Phone`) and shows the snapshot the engine reports every 250 ms.
 
 use super::style::{self, button as btn};
 use super::{icons, MainState, Message};
-use iced::widget::{button, column, container, progress_bar, row, scrollable, slider, svg, text, text_input};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, slider, svg, text, text_input, toggler};
 use iced::{Alignment, Border, Color, Element, Length, Theme};
+use sip_phone::{Command, Direction, LineState, RegState, Snapshot, Transport, LINES};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const LINES: usize = 6;
-/// An outgoing call "connects" this long after Call (screen-only stand-in for the far end answering).
-const CONNECT_AFTER: Duration = Duration::from_secs(2);
-const SIGN_IN_AFTER: Duration = Duration::from_secs(1);
-const AUTO_ANSWER_AFTER: Duration = Duration::from_secs(1);
-const NOTE_FOR: Duration = Duration::from_secs(3);
-const HISTORY_MAX: usize = 50;
-/// The number "Test incoming call" rings from: a reserved fictional number, never a real one.
-const TEST_CALLER: &str = "+1 555 0100";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LineState {
-    #[default]
-    Idle,
-    Calling,
-    Ringing,
-    Connected,
-    Held,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Line {
-    pub state: LineState,
-    pub number: String,
-    pub incoming: bool,
-    /// When Calling / Ringing started.
-    pub since: Option<Instant>,
-    /// When the call was answered: the call timer counts from here.
-    pub answered: Option<Instant>,
-    pub recording: bool,
-    pub in_conf: bool,
-}
-
-impl Line {
-    fn talking(&self) -> bool {
-        matches!(self.state, LineState::Connected | LineState::Held)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Outgoing,
-    Incoming,
-    Missed,
-}
-
-#[derive(Debug, Clone)]
-pub struct HistoryEntry {
-    pub number: String,
-    pub direction: Direction,
-    pub at_secs: u64,
-    pub duration: Option<Duration>,
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Contact {
-    pub name: String,
-    pub number: String,
-}
+const NOTE_FOR: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Side {
@@ -79,43 +20,6 @@ pub enum Side {
     History,
     Contacts,
     Account,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Transport {
-    #[default]
-    Udp,
-    Tcp,
-    Tls,
-}
-
-impl Transport {
-    const ALL: [Transport; 3] = [Transport::Udp, Transport::Tcp, Transport::Tls];
-    const fn label(self) -> &'static str {
-        match self {
-            Transport::Udp => "UDP",
-            Transport::Tcp => "TCP",
-            Transport::Tls => "TLS (encrypted)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Registration {
-    #[default]
-    SignedOut,
-    SigningIn(Instant),
-    SignedIn,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Account {
-    pub display_name: String,
-    pub user: String,
-    pub server: String,
-    pub password: String,
-    pub transport: Transport,
-    pub reg: Registration,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +42,7 @@ pub enum PhoneMsg {
     ToggleAutoConference,
     ToggleDnd,
     Mute,
-    Speakerphone,
+    ToggleAccentOnCalls(bool),
     MicVolume(f32),
     SpeakerVolume(f32),
     ShowSide(Side),
@@ -149,425 +53,273 @@ pub enum PhoneMsg {
     CallNumber(String),
     AccountName(String),
     AccountUser(String),
+    AccountAuthUser(String),
     AccountServer(String),
     AccountPassword(String),
     AccountTransport(Transport),
     SignIn,
     SignOut,
-    TestIncoming,
 }
 
-/// Everything the Phone page shows. Lives in the window only (not saved yet).
-#[derive(Debug, Clone)]
+/// What only the window keeps: the number being typed, the line in front, the account form.
+#[derive(Debug, Clone, Default)]
 pub struct PhoneUi {
     pub dial: String,
-    pub lines: [Line; LINES],
     pub active: usize,
-    pub auto_answer: bool,
-    pub auto_conference: bool,
-    pub dnd: bool,
-    pub muted: bool,
-    pub speakerphone: bool,
-    pub mic_volume: f32,
-    pub speaker_volume: f32,
     pub transfer_mode: bool,
-    pub last_dialed: Option<String>,
-    pub history: Vec<HistoryEntry>,
-    pub contacts: Vec<Contact>,
+    pub side: Side,
     pub new_contact_name: String,
     pub new_contact_number: String,
-    pub side: Side,
-    pub account: Account,
+    /// The account form (password in clear while typed; saved encrypted).
+    pub account: sip_phone::Account,
+    pub last_dialed: Option<String>,
+    /// The engine's last snapshot.
+    pub snap: Snapshot,
+    /// The engine's last note number already shown, and the note on screen now.
+    note_seen: u64,
     pub note: Option<(String, Instant)>,
-}
-
-impl Default for PhoneUi {
-    fn default() -> Self {
-        Self {
-            dial: String::new(),
-            lines: Default::default(),
-            active: 0,
-            auto_answer: false,
-            auto_conference: false,
-            dnd: false,
-            muted: false,
-            speakerphone: false,
-            mic_volume: 80.0,
-            speaker_volume: 80.0,
-            transfer_mode: false,
-            last_dialed: None,
-            history: Vec::new(),
-            contacts: Vec::new(),
-            new_contact_name: String::new(),
-            new_contact_number: String::new(),
-            side: Side::History,
-            account: Account::default(),
-            note: None,
-        }
-    }
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    /// Slider positions (percent).
+    pub mic_volume: f32,
+    pub speaker_volume: f32,
 }
 
 impl PhoneUi {
-    pub fn update(&mut self, msg: PhoneMsg) {
-        self.update_at(msg, Instant::now());
+    pub fn from_settings(s: &crate::settings::Settings) -> Self {
+        let mut account = s.phone_account.clone();
+        account.password = crate::dpapi::unprotect(&s.phone_password);
+        Self { account, mic_volume: 100.0, speaker_volume: 100.0, ..Default::default() }
     }
 
-    /// Moves calls along: Calling -> Connected, auto answer, signing in, and clears old notes. Called every Tick.
-    pub fn tick(&mut self) {
-        self.tick_at(Instant::now());
+    fn line(&self, i: usize) -> sip_phone::LineSnap {
+        self.snap.lines.get(i).cloned().unwrap_or_default()
     }
 
-    fn say(&mut self, note: impl Into<String>, now: Instant) {
-        self.note = Some((note.into(), now));
-    }
-
-    pub fn update_at(&mut self, msg: PhoneMsg, now: Instant) {
-        use PhoneMsg::*;
-        let a = self.active;
-        match msg {
-            DialInput(s) => self.dial = s.chars().take(64).collect(),
-            Key(c) => {
-                if self.lines[a].state == LineState::Connected && !self.transfer_mode {
-                    self.say(format!("Tone {c} sent"), now);
-                } else if self.dial.chars().count() < 64 {
-                    self.dial.push(c);
-                }
-            }
-            Backspace => {
-                self.dial.pop();
-            }
-            CallOrAnswer => self.call_or_answer(now),
-            Hangup => self.hang_up(a, now),
-            SelectLine(i) => self.select_line(i),
-            Hold => match self.lines[a].state {
-                LineState::Connected => {
-                    self.lines[a].state = LineState::Held;
-                    self.say(format!("Line {} on hold", a + 1), now);
-                }
-                LineState::Held => {
-                    self.hold_others(a);
-                    self.lines[a].state = LineState::Connected;
-                    self.say(format!("Line {} back on", a + 1), now);
-                }
-                _ => self.say("Hold works during a call", now),
-            },
-            Transfer => {
-                if self.lines[a].talking() {
-                    self.transfer_mode = !self.transfer_mode;
-                    self.dial.clear();
-                    if self.transfer_mode {
-                        self.say("Type the number to transfer to, then press Transfer", now);
-                    }
-                } else {
-                    self.say("Transfer works during a call", now);
-                }
-            }
-            Record => {
-                if self.lines[a].talking() {
-                    let on = !self.lines[a].recording;
-                    self.lines[a].recording = on;
-                    self.say(if on { "Recording this call" } else { "Recording stopped" }, now);
-                } else {
-                    self.say("Record works during a call", now);
-                }
-            }
-            Conference => self.conference(now),
-            Flash => {
-                if self.lines[a].talking() {
-                    self.say("Flash sent", now);
-                } else {
-                    self.say("Flash works during a call", now);
-                }
-            }
-            Redial => match self.last_dialed.clone() {
-                Some(n) => {
-                    self.dial = n;
-                    self.call_or_answer(now);
-                }
-                None => self.say("Nothing to redial yet", now),
-            },
-            ToggleAutoAnswer => self.auto_answer = !self.auto_answer,
-            ToggleAutoConference => self.auto_conference = !self.auto_conference,
-            ToggleDnd => self.dnd = !self.dnd,
-            Mute => self.muted = !self.muted,
-            Speakerphone => self.speakerphone = !self.speakerphone,
-            MicVolume(v) => self.mic_volume = v.clamp(0.0, 100.0),
-            SpeakerVolume(v) => self.speaker_volume = v.clamp(0.0, 100.0),
-            ShowSide(s) => self.side = s,
-            ContactName(s) => self.new_contact_name = s,
-            ContactNumber(s) => self.new_contact_number = s,
-            AddContact => {
-                let (name, number) = (self.new_contact_name.trim().to_string(), self.new_contact_number.trim().to_string());
-                if name.is_empty() || number.is_empty() {
-                    self.say("Type a name and a number", now);
-                } else {
-                    self.contacts.push(Contact { name, number });
-                    self.contacts.sort_by_key(|c| c.name.to_lowercase());
-                    self.new_contact_name.clear();
-                    self.new_contact_number.clear();
-                }
-            }
-            RemoveContact(i) => {
-                if i < self.contacts.len() {
-                    self.contacts.remove(i);
-                }
-            }
-            CallNumber(n) => {
-                self.transfer_mode = false;
-                self.dial = n;
-                self.call_or_answer(now);
-            }
-            AccountName(s) => self.account.display_name = s,
-            AccountUser(s) => self.account.user = s,
-            AccountServer(s) => self.account.server = s,
-            AccountPassword(s) => self.account.password = s,
-            AccountTransport(t) => self.account.transport = t,
-            SignIn => {
-                if self.account.user.trim().is_empty() || self.account.server.trim().is_empty() {
-                    self.say("Type the username and the server first", now);
-                } else {
-                    self.account.reg = Registration::SigningIn(now);
-                }
-            }
-            SignOut => self.account.reg = Registration::SignedOut,
-            TestIncoming => self.incoming(TEST_CALLER, now),
-        }
-    }
-
-    pub fn tick_at(&mut self, now: Instant) {
-        let mut answer = Vec::new();
-        for (i, l) in self.lines.iter_mut().enumerate() {
-            let waited = l.since.map(|s| now.saturating_duration_since(s)).unwrap_or_default();
-            match l.state {
-                LineState::Calling if waited >= CONNECT_AFTER => {
-                    l.state = LineState::Connected;
-                    l.answered = Some(now);
-                }
-                LineState::Ringing if self.auto_answer && waited >= AUTO_ANSWER_AFTER => answer.push(i),
-                _ => {}
-            }
-        }
-        for i in answer {
-            self.answer(i, now);
-        }
-        if let Registration::SigningIn(t) = self.account.reg {
-            if now.saturating_duration_since(t) >= SIGN_IN_AFTER {
-                self.account.reg = Registration::SignedIn;
-            }
-        }
-        if self.note.as_ref().is_some_and(|(_, t)| now.saturating_duration_since(*t) >= NOTE_FOR) {
-            self.note = None;
-        }
-    }
-
-    fn free_line(&self) -> Option<usize> {
-        if self.lines[self.active].state == LineState::Idle {
-            Some(self.active)
-        } else {
-            self.lines.iter().position(|l| l.state == LineState::Idle)
-        }
-    }
-
-    /// Puts every connected line except `keep` on hold (one conversation at a time, like a desk phone).
-    fn hold_others(&mut self, keep: usize) {
-        let keep_conf = self.lines[keep].in_conf;
-        for (i, l) in self.lines.iter_mut().enumerate() {
-            if i != keep && l.state == LineState::Connected && !(keep_conf && l.in_conf) {
-                l.state = LineState::Held;
-            }
-        }
-    }
-
-    fn call_or_answer(&mut self, now: Instant) {
-        let a = self.active;
-        if self.lines[a].state == LineState::Ringing {
-            self.answer(a, now);
-            return;
-        }
-        let number = self.dial.trim().to_string();
-        if self.transfer_mode && self.lines[a].talking() {
-            if number.is_empty() {
-                self.say("Type the number to transfer to", now);
-                return;
-            }
-            self.end_line(a, Some(format!("Transferred to {number}")), now);
-            self.transfer_mode = false;
-            self.dial.clear();
-            self.say(format!("Transferred to {number}"), now);
-            return;
-        }
-        if number.is_empty() {
-            self.say("Type a number first", now);
-            return;
-        }
-        let Some(free) = self.free_line() else {
-            self.say(format!("All {LINES} lines are busy"), now);
-            return;
-        };
-        self.hold_others(free);
-        self.lines[free] = Line { state: LineState::Calling, number: number.clone(), since: Some(now), ..Default::default() };
-        self.active = free;
-        self.last_dialed = Some(number);
-        self.dial.clear();
-    }
-
-    fn answer(&mut self, i: usize, now: Instant) {
-        let others_talking = self.lines.iter().enumerate().any(|(j, l)| j != i && l.talking());
-        if self.auto_conference && others_talking {
-            for l in self.lines.iter_mut().filter(|l| l.talking()) {
-                l.state = LineState::Connected;
-                l.in_conf = true;
-            }
-            self.lines[i].in_conf = true;
-        } else {
-            self.hold_others(i);
-        }
-        let l = &mut self.lines[i];
-        l.state = LineState::Connected;
-        l.answered = Some(now);
-        self.active = i;
-    }
-
-    /// Ends line `i` and writes it to the history.
-    fn end_line(&mut self, i: usize, note: Option<String>, now: Instant) {
-        let l = std::mem::take(&mut self.lines[i]);
-        let direction = match (l.incoming, l.answered) {
-            (true, None) => Direction::Missed,
-            (true, Some(_)) => Direction::Incoming,
-            (false, _) => Direction::Outgoing,
-        };
-        self.history.insert(
-            0,
-            HistoryEntry {
-                number: l.number,
-                direction,
-                at_secs: now_secs(),
-                duration: l.answered.map(|t| now.saturating_duration_since(t)),
-                note,
-            },
-        );
-        self.history.truncate(HISTORY_MAX);
-        if l.in_conf && self.lines.iter().filter(|x| x.in_conf).count() < 2 {
-            for x in self.lines.iter_mut() {
-                x.in_conf = false;
-            }
-        }
-    }
-
-    fn hang_up(&mut self, i: usize, now: Instant) {
-        match self.lines[i].state {
-            LineState::Idle => self.say("No call on this line", now),
-            LineState::Ringing => self.end_line(i, Some("Declined".into()), now),
-            LineState::Calling => self.end_line(i, Some("Cancelled".into()), now),
-            _ => self.end_line(i, None, now),
-        }
-        self.transfer_mode = false;
-    }
-
-    fn select_line(&mut self, i: usize) {
-        if i >= LINES || i == self.active {
-            return;
-        }
-        let a = self.active;
-        if self.lines[a].state == LineState::Connected && !(self.lines[a].in_conf && self.lines[i].in_conf) {
-            self.lines[a].state = LineState::Held;
-        }
-        self.transfer_mode = false;
-        self.active = i;
-        if self.lines[i].state == LineState::Held {
-            self.hold_others(i);
-            self.lines[i].state = LineState::Connected;
-        }
-    }
-
-    fn conference(&mut self, now: Instant) {
-        let n = self.lines.iter().filter(|l| l.talking()).count();
-        if n < 2 {
-            self.say("Conference needs two calls: dial a second line, then press Conference", now);
-            return;
-        }
-        for l in self.lines.iter_mut().filter(|l| l.talking()) {
-            l.state = LineState::Connected;
-            l.in_conf = true;
-        }
-        self.say(format!("Conference: {n} calls joined"), now);
-    }
-
-    fn incoming(&mut self, number: &str, now: Instant) {
-        let missed = |s: &mut Self, why: &str| {
-            s.history.insert(
-                0,
-                HistoryEntry { number: number.to_string(), direction: Direction::Missed, at_secs: now_secs(), duration: None, note: Some(why.into()) },
-            );
-            s.history.truncate(HISTORY_MAX);
-        };
-        if self.dnd {
-            missed(self, "Do not disturb");
-            self.say(format!("Missed a call from {number} (Do not disturb)"), now);
-            return;
-        }
-        let Some(free) = self.lines.iter().position(|l| l.state == LineState::Idle) else {
-            missed(self, "All lines busy");
-            return;
-        };
-        self.lines[free] = Line { state: LineState::Ringing, number: number.to_string(), incoming: true, since: Some(now), ..Default::default() };
-        if self.lines[self.active].state == LineState::Idle {
-            self.active = free;
-        }
-        self.say(format!("Incoming call on line {}", free + 1), now);
-    }
-
-    /// (status line, main line, flags) for the display at the top of the phone.
-    fn display(&self, now: Instant) -> (String, String, String) {
-        let l = &self.lines[self.active];
-        let timer = l.answered.map(|t| clock(now.saturating_duration_since(t))).unwrap_or_default();
-        let (status, main) = match l.state {
-            LineState::Idle if self.dial.is_empty() => (
-                "Ready".to_string(),
-                match self.account.reg {
-                    Registration::SignedIn => format!("Your username is: {}", self.account.user),
-                    Registration::SigningIn(_) => "Signing in\u{2026}".to_string(),
-                    Registration::SignedOut => "Not signed in".to_string(),
-                },
-            ),
-            LineState::Idle => ("Dialing".to_string(), self.dial.clone()),
-            LineState::Calling => ("Calling\u{2026}".to_string(), l.number.clone()),
-            LineState::Ringing => ("Incoming call".to_string(), l.number.clone()),
-            LineState::Connected if self.transfer_mode => (format!("Transfer {} to", l.number), if self.dial.is_empty() { "\u{2026}".into() } else { self.dial.clone() }),
-            LineState::Connected if l.in_conf => (format!("Conference \u{00B7} {timer}"), l.number.clone()),
-            LineState::Connected => (format!("Connected \u{00B7} {timer}"), l.number.clone()),
-            LineState::Held => (format!("On hold \u{00B7} {timer}"), l.number.clone()),
-        };
-        let mut flags: Vec<&str> = Vec::new();
-        if l.recording {
-            flags.push("REC");
-        }
-        if self.muted {
-            flags.push("Muted");
-        }
-        if self.speakerphone {
-            flags.push("Speaker");
-        }
-        if self.auto_answer {
-            flags.push("Auto answer");
-        }
-        if self.auto_conference {
-            flags.push("Auto conference");
-        }
-        if self.dnd {
-            flags.push("Do not disturb");
-        }
-        (format!("Line {} \u{00B7} {status}", self.active + 1), main, flags.join("  \u{00B7}  "))
+    fn say(&mut self, t: impl Into<String>) {
+        self.note = Some((t.into(), Instant::now()));
     }
 }
 
+fn send(c: Command) {
+    crate::remote::send(crate::ipc::ClientMsg::Phone(c));
+}
+
+/// Every Tick: take the engine's snapshot.
+pub fn tick(state: &mut MainState) {
+    let snap = state.handles.remote.as_ref().map(|l| l.phone.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let Some(snap) = snap else { return };
+    let p = &mut state.phone;
+    if let Some((n, text)) = snap.note.clone() {
+        if n != p.note_seen {
+            p.note_seen = n;
+            p.say(text);
+        }
+    }
+    // A call rings while the line in front is free: bring it to the front.
+    let front_idle = snap.lines.get(p.active).is_none_or(|l| l.state == LineState::Idle);
+    if front_idle {
+        if let Some(i) = snap.lines.iter().position(|l| l.state == LineState::Ringing) {
+            p.active = i;
+        }
+    }
+    if snap.lines.get(p.active).is_none_or(|l| !matches!(l.state, LineState::Connected | LineState::Held)) {
+        p.transfer_mode = false;
+    }
+    p.snap = snap;
+    if p.note.as_ref().is_some_and(|(_, t)| t.elapsed() >= NOTE_FOR) {
+        p.note = None;
+    }
+}
+
+pub fn update(state: &mut MainState, msg: PhoneMsg) {
+    use PhoneMsg::*;
+    let p = &mut state.phone;
+    let a = p.active;
+    let line = p.line(a);
+    let talking = matches!(line.state, LineState::Connected | LineState::Held);
+    match msg {
+        DialInput(s) => p.dial = s.chars().take(64).collect(),
+        Key(c) => {
+            if line.state == LineState::Connected && !p.transfer_mode {
+                send(Command::Dtmf { line: a, digit: c });
+                p.say(format!("Tone {c}"));
+            } else if p.dial.chars().count() < 64 {
+                p.dial.push(c);
+            }
+        }
+        Backspace => {
+            p.dial.pop();
+        }
+        CallOrAnswer => call_or_answer(p),
+        Hangup => {
+            if line.state != LineState::Idle {
+                send(Command::Hangup { line: a });
+            }
+            p.transfer_mode = false;
+        }
+        SelectLine(i) => {
+            if i < LINES && i != a {
+                p.active = i;
+                p.transfer_mode = false;
+                if matches!(p.line(i).state, LineState::Connected | LineState::Held) {
+                    send(Command::Focus { line: i });
+                }
+            }
+        }
+        Hold => {
+            if talking {
+                send(Command::Hold { line: a, on: line.state == LineState::Connected });
+            } else {
+                p.say("Hold works during a call");
+            }
+        }
+        Transfer => {
+            if talking {
+                p.transfer_mode = !p.transfer_mode;
+                p.dial.clear();
+                if p.transfer_mode {
+                    p.say("Type the number to transfer to, then press Transfer");
+                }
+            } else {
+                p.say("Transfer works during a call");
+            }
+        }
+        Record => {
+            if talking {
+                send(Command::Record { line: a, on: !line.recording });
+            } else {
+                p.say("Record works during a call");
+            }
+        }
+        Conference => send(Command::Conference),
+        Flash => {
+            if line.state == LineState::Connected {
+                send(Command::Dtmf { line: a, digit: '!' });
+                p.say("Flash sent");
+            } else {
+                p.say("Flash works during a call");
+            }
+        }
+        Redial => {
+            let last = p.last_dialed.clone().or_else(|| p.snap.history.iter().find(|h| h.direction == Direction::Outgoing).map(|h| h.number.clone()));
+            match last {
+                Some(n) => {
+                    p.dial = n;
+                    p.transfer_mode = false;
+                    call_or_answer(p);
+                }
+                None => p.say("Nothing to redial yet"),
+            }
+        }
+        ToggleAutoAnswer => send(Command::SetAutoAnswer(!p.snap.auto_answer)),
+        ToggleAutoConference => send(Command::SetAutoConference(!p.snap.auto_conference)),
+        ToggleDnd => send(Command::SetDnd(!p.snap.dnd)),
+        Mute => send(Command::Mute(!p.snap.muted)),
+        ToggleAccentOnCalls(on) => {
+            state.settings.phone_accent_on_calls = on;
+            super::persist(&state.settings);
+        }
+        MicVolume(v) => {
+            p.mic_volume = v;
+            send(Command::MicGain(v / 100.0));
+        }
+        SpeakerVolume(v) => {
+            p.speaker_volume = v;
+            send(Command::SpeakerGain(v / 100.0));
+        }
+        ShowSide(s) => p.side = s,
+        ContactName(s) => p.new_contact_name = s,
+        ContactNumber(s) => p.new_contact_number = s,
+        AddContact => {
+            let (name, number) = (p.new_contact_name.trim().to_string(), p.new_contact_number.trim().to_string());
+            if name.is_empty() || number.is_empty() {
+                p.say("Type a name and a number");
+            } else {
+                p.new_contact_name.clear();
+                p.new_contact_number.clear();
+                state.settings.phone_contacts.push((name, number));
+                state.settings.phone_contacts.sort_by_key(|(n, _)| n.to_lowercase());
+                super::persist(&state.settings);
+            }
+        }
+        RemoveContact(i) => {
+            if i < state.settings.phone_contacts.len() {
+                state.settings.phone_contacts.remove(i);
+                super::persist(&state.settings);
+            }
+        }
+        CallNumber(n) => {
+            p.transfer_mode = false;
+            p.dial = n;
+            call_or_answer(p);
+        }
+        AccountName(s) => p.account.display_name = s,
+        AccountUser(s) => p.account.user = s,
+        AccountAuthUser(s) => p.account.auth_user = s,
+        AccountServer(s) => p.account.server = s,
+        AccountPassword(s) => p.account.password = s,
+        AccountTransport(t) => p.account.transport = t,
+        SignIn => {
+            if p.account.user.trim().is_empty() || p.account.server.trim().is_empty() {
+                p.say("Type the username and the server first");
+                return;
+            }
+            let account = p.account.clone();
+            let mut saved = account.clone();
+            saved.password.clear();
+            state.settings.phone_account = saved;
+            state.settings.phone_password = crate::dpapi::protect(&account.password);
+            state.settings.phone_auto_sign_in = true;
+            super::persist(&state.settings);
+            send(Command::SignIn(account));
+        }
+        SignOut => {
+            send(Command::SignOut);
+            state.settings.phone_auto_sign_in = false;
+            super::persist(&state.settings);
+        }
+    }
+}
+
+fn call_or_answer(p: &mut PhoneUi) {
+    let a = p.active;
+    let line = p.line(a);
+    if line.state == LineState::Ringing {
+        send(Command::Answer { line: a });
+        return;
+    }
+    let number = p.dial.trim().to_string();
+    if p.transfer_mode && matches!(line.state, LineState::Connected | LineState::Held) {
+        if number.is_empty() {
+            p.say("Type the number to transfer to");
+            return;
+        }
+        send(Command::Transfer { line: a, target: number });
+        p.transfer_mode = false;
+        p.dial.clear();
+        return;
+    }
+    if number.is_empty() {
+        p.say("Type a number first");
+        return;
+    }
+    if p.snap.reg != RegState::On {
+        p.say("Sign in first (Account)");
+        p.side = Side::Account;
+        return;
+    }
+    let free = if line.state == LineState::Idle { Some(a) } else { p.snap.lines.iter().position(|l| l.state == LineState::Idle) };
+    let Some(free) = free else {
+        p.say(format!("All {LINES} lines are busy"));
+        return;
+    };
+    send(Command::Dial { line: free, target: number.clone() });
+    p.active = free;
+    p.last_dialed = Some(number);
+    p.dial.clear();
+}
+
 /// 01:23 or 1:02:03.
-pub fn clock(d: Duration) -> String {
-    let s = d.as_secs();
+fn clock(s: u32) -> String {
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
@@ -575,7 +327,8 @@ pub fn clock(d: Duration) -> String {
     }
 }
 
-fn when(now: u64, then: u64) -> String {
+fn when(then: u64) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let d = now.saturating_sub(then);
     match d {
         0..=59 => "just now".into(),
@@ -583,6 +336,51 @@ fn when(now: u64, then: u64) -> String {
         3600..=86_399 => format!("{} h ago", d / 3600),
         _ => format!("{} d ago", d / 86_400),
     }
+}
+
+/// (status line, main line, flags) for the display.
+fn display(p: &PhoneUi) -> (String, String, String) {
+    let l = p.line(p.active);
+    let who = if l.remote_name.is_empty() { l.remote.clone() } else { format!("{} ({})", l.remote_name, l.remote) };
+    let timer = clock(l.connected_secs);
+    let (status, main) = match l.state {
+        LineState::Idle if p.dial.is_empty() => (
+            "Ready".to_string(),
+            match p.snap.reg {
+                RegState::On if !p.snap.user.is_empty() => format!("Your username is: {}", p.snap.user),
+                RegState::On => "Ready".to_string(),
+                RegState::SigningIn => "Signing in\u{2026}".to_string(),
+                RegState::Failed | RegState::Off => "Not signed in".to_string(),
+            },
+        ),
+        LineState::Idle => ("Dialing".to_string(), p.dial.clone()),
+        LineState::Calling if l.ringing => ("Ringing\u{2026}".to_string(), who),
+        LineState::Calling => ("Calling\u{2026}".to_string(), who),
+        LineState::Ringing => ("Incoming call".to_string(), who),
+        LineState::Connected if p.transfer_mode => (format!("Transfer {} to", l.remote), if p.dial.is_empty() { "\u{2026}".into() } else { p.dial.clone() }),
+        LineState::Connected if l.transferring => ("Transferring\u{2026}".to_string(), who),
+        LineState::Connected if l.conf => (format!("Conference \u{00B7} {timer}"), who),
+        LineState::Connected if l.remote_hold => (format!("Held by the other side \u{00B7} {timer}"), who),
+        LineState::Connected => (format!("Connected \u{00B7} {timer}"), who),
+        LineState::Held => (format!("On hold \u{00B7} {timer}"), who),
+    };
+    let mut flags: Vec<&str> = Vec::new();
+    if l.recording {
+        flags.push("REC");
+    }
+    if p.snap.muted {
+        flags.push("Muted");
+    }
+    if p.snap.auto_answer {
+        flags.push("Auto answer");
+    }
+    if p.snap.auto_conference {
+        flags.push("Auto conference");
+    }
+    if p.snap.dnd {
+        flags.push("Do not disturb");
+    }
+    (format!("Line {} \u{00B7} {status}", p.active + 1), main, flags.join("  \u{00B7}  "))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -649,11 +447,10 @@ const KEYS: [(char, &str); 12] = [
 pub fn phone_tab<'a>(state: &'a MainState, wide: bool) -> Element<'a, Message> {
     let t = style::tokens_for(state.settings.theme_dark);
     let p = &state.phone;
-    let now = Instant::now();
-    let active = &p.lines[p.active];
+    let active = p.line(p.active);
 
     // Display.
-    let (status, main, flags) = p.display(now);
+    let (status, main, flags) = display(p);
     let mut screen = column![
         text(status).size(13).color(t.muted_strong),
         text(main).size(24).font(bold()).color(t.text),
@@ -671,7 +468,8 @@ pub fn phone_tab<'a>(state: &'a MainState, wide: bool) -> Element<'a, Message> {
 
     // Lines 1-6.
     let mut lines = row![].spacing(6);
-    for (i, l) in p.lines.iter().enumerate() {
+    for i in 0..LINES {
+        let l = p.line(i);
         let dot = match l.state {
             LineState::Idle => t.line_strong,
             LineState::Calling => t.primary,
@@ -695,16 +493,16 @@ pub fn phone_tab<'a>(state: &'a MainState, wide: bool) -> Element<'a, Message> {
 
     // Function keys.
     let keys1 = row![
-        fkey("Transfer", p.transfer_mode, PhoneMsg::Transfer),
+        fkey("Transfer", p.transfer_mode || active.transferring, PhoneMsg::Transfer),
         fkey("Hold", active.state == LineState::Held, PhoneMsg::Hold),
         fkey("Record", active.recording, PhoneMsg::Record),
-        fkey("Conference", active.in_conf, PhoneMsg::Conference),
+        fkey("Conference", active.conf, PhoneMsg::Conference),
     ]
     .spacing(6);
     let keys2 = row![
-        fkey("Auto answer", p.auto_answer, PhoneMsg::ToggleAutoAnswer),
-        fkey("Auto conf", p.auto_conference, PhoneMsg::ToggleAutoConference),
-        fkey("DND", p.dnd, PhoneMsg::ToggleDnd),
+        fkey("Auto answer", p.snap.auto_answer, PhoneMsg::ToggleAutoAnswer),
+        fkey("Auto conf", p.snap.auto_conference, PhoneMsg::ToggleAutoConference),
+        fkey("DND", p.snap.dnd, PhoneMsg::ToggleDnd),
     ]
     .spacing(6);
 
@@ -754,20 +552,19 @@ pub fn phone_tab<'a>(state: &'a MainState, wide: bool) -> Element<'a, Message> {
     let call_row = row![call_btn, hang_btn].spacing(10);
 
     let small_keys = row![
-        fkey("Mute", p.muted, PhoneMsg::Mute),
-        fkey("Speaker", p.speakerphone, PhoneMsg::Speakerphone),
+        fkey("Mute", p.snap.muted, PhoneMsg::Mute),
         fkey("Flash", false, PhoneMsg::Flash),
         fkey("Redial", false, PhoneMsg::Redial),
     ]
     .spacing(6);
 
-    // Volumes.
-    let mic_level = if p.muted { 0.0 } else { state.level.clamp(0.0, 1.0) };
+    // Volumes and accent.
+    let mic_level = if p.snap.muted { 0.0 } else { state.level.clamp(0.0, 1.0) };
     let volumes = column![
         row![
             glyph(icons::MIC, 16.0, t.muted_strong),
             text("Mic").size(13).width(Length::Fixed(56.0)),
-            slider(0.0..=100.0, p.mic_volume, |v| m(PhoneMsg::MicVolume(v))).step(1.0_f32).width(Length::Fill),
+            slider(0.0..=200.0, p.mic_volume, |v| m(PhoneMsg::MicVolume(v))).step(5.0_f32).width(Length::Fill),
             progress_bar(0.0..=1.0, mic_level).length(Length::Fixed(56.0)).girth(Length::Fixed(6.0)).style(style::meter),
         ]
         .spacing(10)
@@ -775,8 +572,20 @@ pub fn phone_tab<'a>(state: &'a MainState, wide: bool) -> Element<'a, Message> {
         row![
             glyph(icons::SPEAKER, 16.0, t.muted_strong),
             text("Speaker").size(13).width(Length::Fixed(56.0)),
-            slider(0.0..=100.0, p.speaker_volume, |v| m(PhoneMsg::SpeakerVolume(v))).step(1.0_f32).width(Length::Fill),
+            slider(0.0..=200.0, p.speaker_volume, |v| m(PhoneMsg::SpeakerVolume(v))).step(5.0_f32).width(Length::Fill),
             text(format!("{:.0}%", p.speaker_volume)).size(12).color(t.muted).width(Length::Fixed(56.0)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        row![
+            glyph(icons::TRANSLATE, 16.0, t.muted_strong),
+            column![
+                text("Convert my accent on phone calls").size(13),
+                text("Accent turns on when a call connects and back off after it.").size(11).color(t.muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(state.settings.phone_accent_on_calls).on_toggle(|on| m(PhoneMsg::ToggleAccentOnCalls(on))).size(22).style(style::toggle),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -790,27 +599,12 @@ pub fn phone_tab<'a>(state: &'a MainState, wide: bool) -> Element<'a, Message> {
 
     let side = side_panel(state, &t);
 
-    let preview = container(
-        row![
-            text("Preview: this is the phone screen only. No real calls are made yet: a call \"connects\" after two seconds so every button can be tried.")
-                .size(13)
-                .color(t.muted_strong)
-                .width(Length::Fill),
-            btn(text("Test incoming call").size(13)).padding([6, 14]).on_press(m(PhoneMsg::TestIncoming)).style(style::outline),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding(12)
-    .width(Length::Fill)
-    .style(style::soft_box);
-
     let body: Element<'a, Message> = if wide {
         row![container(phone).width(Length::Fixed(420.0)), container(side).width(Length::Fill)].spacing(18).into()
     } else {
         column![phone, side].spacing(18).into()
     };
-    scrollable(column![preview, body].spacing(18).padding(iced::Padding { top: 0.0, right: 14.0, bottom: 0.0, left: 0.0 })).into()
+    scrollable(container(body).padding(iced::Padding { top: 0.0, right: 14.0, bottom: 0.0, left: 0.0 })).into()
 }
 
 fn side_panel<'a>(state: &'a MainState, t: &style::Tokens) -> Element<'a, Message> {
@@ -823,35 +617,35 @@ fn side_panel<'a>(state: &'a MainState, t: &style::Tokens) -> Element<'a, Messag
     .spacing(6);
     let body: Element<'a, Message> = match p.side {
         Side::History => history(p, t),
-        Side::Contacts => contacts(p, t),
+        Side::Contacts => contacts(state, t),
         Side::Account => account(p, t),
     };
     container(column![tabs, body].spacing(16)).padding(20).width(Length::Fill).style(style::card).into()
 }
 
 fn history<'a>(p: &'a PhoneUi, t: &style::Tokens) -> Element<'a, Message> {
-    if p.history.is_empty() {
+    if p.snap.history.is_empty() {
         return text("No calls yet.").size(13).color(t.muted).into();
     }
-    let now = now_secs();
     let mut col = column![].spacing(10);
-    for h in p.history.iter().take(30) {
+    for h in p.snap.history.iter().take(30) {
         let (mark, color) = match h.direction {
             Direction::Outgoing => ("\u{2197} Out", t.primary),
             Direction::Incoming => ("\u{2199} In", t.success),
             Direction::Missed => ("\u{2715} Missed", t.danger),
         };
-        let mut detail = vec![when(now, h.at_secs)];
-        if let Some(d) = h.duration {
-            detail.push(clock(d));
+        let mut detail = vec![when(h.at_secs)];
+        if h.secs > 0 {
+            detail.push(clock(h.secs));
         }
-        if let Some(n) = &h.note {
-            detail.push(n.clone());
+        if !h.note.is_empty() {
+            detail.push(h.note.clone());
         }
+        let who = if h.name.is_empty() { h.number.clone() } else { format!("{} ({})", h.name, h.number) };
         col = col.push(
             row![
                 text(mark).size(12).font(bold()).color(color).width(Length::Fixed(76.0)),
-                column![text(h.number.as_str()).size(14), text(detail.join("  \u{00B7}  ")).size(12).color(t.muted)].spacing(2).width(Length::Fill),
+                column![text(who).size(14), text(detail.join("  \u{00B7}  ")).size(12).color(t.muted)].spacing(2).width(Length::Fill),
                 btn(text("Call").size(12)).padding([4, 12]).on_press(m(PhoneMsg::CallNumber(h.number.clone()))).style(style::outline),
             ]
             .spacing(10)
@@ -861,7 +655,8 @@ fn history<'a>(p: &'a PhoneUi, t: &style::Tokens) -> Element<'a, Message> {
     col.into()
 }
 
-fn contacts<'a>(p: &'a PhoneUi, t: &style::Tokens) -> Element<'a, Message> {
+fn contacts<'a>(state: &'a MainState, t: &style::Tokens) -> Element<'a, Message> {
+    let p = &state.phone;
     let add = row![
         text_input("Name", &p.new_contact_name).on_input(|s| m(PhoneMsg::ContactName(s))).padding([8, 10]).size(13),
         text_input("Number", &p.new_contact_number).on_input(|s| m(PhoneMsg::ContactNumber(s))).on_submit(m(PhoneMsg::AddContact)).padding([8, 10]).size(13),
@@ -870,14 +665,14 @@ fn contacts<'a>(p: &'a PhoneUi, t: &style::Tokens) -> Element<'a, Message> {
     .spacing(8)
     .align_y(Alignment::Center);
     let mut col = column![add].spacing(10);
-    if p.contacts.is_empty() {
+    if state.settings.phone_contacts.is_empty() {
         col = col.push(text("No contacts yet. Add a name and number above.").size(13).color(t.muted));
     }
-    for (i, c) in p.contacts.iter().enumerate() {
+    for (i, (name, number)) in state.settings.phone_contacts.iter().enumerate() {
         col = col.push(
             row![
-                column![text(c.name.as_str()).size(14).font(bold()), text(c.number.as_str()).size(12).color(t.muted)].spacing(2).width(Length::Fill),
-                btn(text("Call").size(12)).padding([4, 12]).on_press(m(PhoneMsg::CallNumber(c.number.clone()))).style(style::outline),
+                column![text(name.as_str()).size(14).font(bold()), text(number.as_str()).size(12).color(t.muted)].spacing(2).width(Length::Fill),
+                btn(text("Call").size(12)).padding([4, 12]).on_press(m(PhoneMsg::CallNumber(number.clone()))).style(style::outline),
                 btn(text("Remove").size(12)).padding([4, 10]).on_press(m(PhoneMsg::RemoveContact(i))).style(style::text_button),
             ]
             .spacing(8)
@@ -891,34 +686,38 @@ fn account<'a>(p: &'a PhoneUi, t: &style::Tokens) -> Element<'a, Message> {
     let a = &p.account;
     let field = |label: &'a str, ph: &'a str, value: &'a str, secure: bool, msg: fn(String) -> PhoneMsg| -> Element<'a, Message> {
         row![
-            text(label).size(13).width(Length::Fixed(110.0)),
+            text(label).size(13).width(Length::Fixed(120.0)),
             text_input(ph, value).on_input(move |s| m(msg(s))).secure(secure).padding([8, 10]).size(13),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
         .into()
     };
-    let mut transports = row![text("Transport").size(13).width(Length::Fixed(110.0))].spacing(6).align_y(Alignment::Center);
+    let mut transports = row![text("Transport").size(13).width(Length::Fixed(120.0))].spacing(6).align_y(Alignment::Center);
     for tr in Transport::ALL {
-        transports = transports.push(btn(text(tr.label()).size(12)).padding([6, 12]).on_press(m(PhoneMsg::AccountTransport(tr))).style(style::tile(a.transport == tr)));
+        let label = if tr == Transport::Tls { "TLS (soon)" } else { tr.label() };
+        transports = transports.push(btn(text(label).size(12)).padding([6, 12]).on_press(m(PhoneMsg::AccountTransport(tr))).style(style::tile(a.transport == tr)));
     }
-    let (state_text, color) = match a.reg {
-        Registration::SignedIn => (format!("Signed in as {}@{}", a.user, a.server), t.success),
-        Registration::SigningIn(_) => ("Signing in\u{2026}".to_string(), t.warning),
-        Registration::SignedOut => ("Not signed in".to_string(), t.muted),
+    let color = match p.snap.reg {
+        RegState::On => t.success,
+        RegState::SigningIn => t.warning,
+        RegState::Failed => t.danger,
+        RegState::Off => t.muted,
     };
-    let action = match a.reg {
-        Registration::SignedOut => btn(text("Sign in").size(13)).padding([7, 18]).on_press(m(PhoneMsg::SignIn)).style(style::primary),
+    let action = match p.snap.reg {
+        RegState::Off | RegState::Failed => btn(text("Sign in").size(13)).padding([7, 18]).on_press(m(PhoneMsg::SignIn)).style(style::primary),
         _ => btn(text("Sign out").size(13)).padding([7, 18]).on_press(m(PhoneMsg::SignOut)).style(style::outline),
     };
+    let reg_text = if p.snap.reg_text.is_empty() { "Not signed in" } else { p.snap.reg_text.as_str() };
     column![
         field("Display name", "Shown to the people you call", &a.display_name, false, PhoneMsg::AccountName),
         field("Username", "Extension or SIP user, e.g. 1001", &a.user, false, PhoneMsg::AccountUser),
+        field("Auth username", "Only if your PBX gives a different one", &a.auth_user, false, PhoneMsg::AccountAuthUser),
         field("Server", "pbx.example.com or 10.0.0.5:5060", &a.server, false, PhoneMsg::AccountServer),
         field("Password", "SIP password", &a.password, true, PhoneMsg::AccountPassword),
         transports,
-        row![text(state_text).size(13).color(color).width(Length::Fill), action].spacing(10).align_y(Alignment::Center),
-        text("Not saved yet: this preview forgets the account when ClearSpeak closes.").size(12).color(t.muted),
+        row![text(reg_text).size(13).color(color).width(Length::Fill), action].spacing(10).align_y(Alignment::Center),
+        text("Saved on this PC (the password encrypted). ClearSpeak signs in again by itself when it starts.").size(12).color(t.muted),
     ]
     .spacing(12)
     .into()
@@ -928,87 +727,24 @@ fn account<'a>(p: &'a PhoneUi, t: &style::Tokens) -> Element<'a, Message> {
 mod tests {
     use super::*;
 
-    fn dial(p: &mut PhoneUi, n: &str, now: Instant) {
-        p.update_at(PhoneMsg::DialInput(n.into()), now);
-        p.update_at(PhoneMsg::CallOrAnswer, now);
-    }
-
-    #[test]
-    fn a_call_connects_then_hangs_up_into_history() {
-        let t0 = Instant::now();
-        let mut p = PhoneUi::default();
-        dial(&mut p, "1001", t0);
-        assert_eq!(p.lines[0].state, LineState::Calling);
-        p.tick_at(t0 + CONNECT_AFTER);
-        assert_eq!(p.lines[0].state, LineState::Connected);
-        p.update_at(PhoneMsg::Hangup, t0 + Duration::from_secs(10));
-        assert_eq!(p.lines[0].state, LineState::Idle);
-        assert_eq!(p.history[0].direction, Direction::Outgoing);
-        assert_eq!(p.history[0].duration, Some(Duration::from_secs(8)));
-        assert_eq!(p.last_dialed.as_deref(), Some("1001"));
-    }
-
-    #[test]
-    fn a_second_call_holds_the_first_and_conference_joins_them() {
-        let t0 = Instant::now();
-        let mut p = PhoneUi::default();
-        dial(&mut p, "1001", t0);
-        p.tick_at(t0 + CONNECT_AFTER);
-        dial(&mut p, "1002", t0 + CONNECT_AFTER);
-        assert_eq!(p.lines[0].state, LineState::Held);
-        assert_eq!(p.active, 1);
-        p.tick_at(t0 + CONNECT_AFTER * 2);
-        p.update_at(PhoneMsg::Conference, t0 + CONNECT_AFTER * 2);
-        assert!(p.lines[0].in_conf && p.lines[1].in_conf);
-        assert_eq!(p.lines[0].state, LineState::Connected);
-        p.update_at(PhoneMsg::Hangup, t0 + CONNECT_AFTER * 3);
-        assert!(!p.lines[0].in_conf, "one call left is no longer a conference");
-    }
-
-    #[test]
-    fn transfer_ends_the_line_with_a_note() {
-        let t0 = Instant::now();
-        let mut p = PhoneUi::default();
-        dial(&mut p, "1001", t0);
-        p.tick_at(t0 + CONNECT_AFTER);
-        p.update_at(PhoneMsg::Transfer, t0 + CONNECT_AFTER);
-        p.update_at(PhoneMsg::Key('2'), t0 + CONNECT_AFTER);
-        assert_eq!(p.dial, "2", "keys type the transfer number, not tones");
-        p.update_at(PhoneMsg::CallOrAnswer, t0 + CONNECT_AFTER);
-        assert_eq!(p.lines[0].state, LineState::Idle);
-        assert_eq!(p.history[0].note.as_deref(), Some("Transferred to 2"));
-    }
-
-    #[test]
-    fn dnd_misses_and_auto_answer_answers() {
-        let t0 = Instant::now();
-        let mut p = PhoneUi { dnd: true, ..Default::default() };
-        p.update_at(PhoneMsg::TestIncoming, t0);
-        assert_eq!(p.history[0].direction, Direction::Missed);
-        assert!(p.lines.iter().all(|l| l.state == LineState::Idle));
-
-        let mut p = PhoneUi { auto_answer: true, ..Default::default() };
-        p.update_at(PhoneMsg::TestIncoming, t0);
-        assert_eq!(p.lines[0].state, LineState::Ringing);
-        p.tick_at(t0 + AUTO_ANSWER_AFTER);
-        assert_eq!(p.lines[0].state, LineState::Connected);
-    }
-
-    #[test]
-    fn switching_lines_holds_and_resumes() {
-        let t0 = Instant::now();
-        let mut p = PhoneUi::default();
-        dial(&mut p, "1001", t0);
-        p.tick_at(t0 + CONNECT_AFTER);
-        p.update_at(PhoneMsg::SelectLine(3), t0);
-        assert_eq!(p.lines[0].state, LineState::Held);
-        p.update_at(PhoneMsg::SelectLine(0), t0);
-        assert_eq!(p.lines[0].state, LineState::Connected);
-    }
-
     #[test]
     fn clock_formats() {
-        assert_eq!(clock(Duration::from_secs(83)), "01:23");
-        assert_eq!(clock(Duration::from_secs(3723)), "1:02:03");
+        assert_eq!(clock(83), "01:23");
+        assert_eq!(clock(3723), "1:02:03");
+    }
+
+    #[test]
+    fn display_follows_the_snapshot() {
+        let mut p = PhoneUi::default();
+        p.snap.lines = vec![sip_phone::LineSnap::default(); LINES];
+        assert_eq!(display(&p).1, "Not signed in");
+        p.snap.reg = RegState::On;
+        p.snap.user = "1001".into();
+        assert_eq!(display(&p).1, "Your username is: 1001");
+        p.snap.lines[0] = sip_phone::LineSnap { state: LineState::Connected, remote: "2002".into(), connected_secs: 65, recording: true, ..Default::default() };
+        let (status, main, flags) = display(&p);
+        assert_eq!(status, "Line 1 \u{00B7} Connected \u{00B7} 01:05");
+        assert_eq!(main, "2002");
+        assert_eq!(flags, "REC");
     }
 }

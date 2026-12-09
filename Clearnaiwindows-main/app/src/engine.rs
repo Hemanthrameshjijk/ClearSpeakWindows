@@ -1536,6 +1536,9 @@ fn spawn_mic_pipeline(
                 // Virtual microphone switched off (Devices page): meeting apps get silence. The monitor below
                 // still plays the processed voice, so the user can test without being heard in a call.
                 let to_meeting: &[f32] = if handles.virtual_mic.is_on() { &synced } else { &silence };
+                // The built-in phone gets the same final voice (noise removed, accent converted); a no-op without a
+                // live phone call.
+                sip_phone::feed_mic(&synced);
                 push_frame(&mic_out, to_meeting);
                 // Real, tested write into the driver-transport shared
                 // section (see docs/DRIVER_PLAN.md) - a genuine second

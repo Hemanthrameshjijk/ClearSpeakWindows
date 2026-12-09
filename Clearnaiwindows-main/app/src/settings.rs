@@ -263,6 +263,21 @@ pub struct Settings {
     /// This agent's VICIdial user ID.
     #[serde(default)]
     pub vicidial_agent_user: String,
+    /// Built-in phone (Phone tab): the SIP account. Its password is not in here but in `phone_password`, encrypted
+    /// (`dpapi::protect`).
+    #[serde(default)]
+    pub phone_account: sip_phone::Account,
+    #[serde(default)]
+    pub phone_password: String,
+    /// Sign the phone in when ClearSpeak starts (set by a successful Sign in, cleared by Sign out).
+    #[serde(default)]
+    pub phone_auto_sign_in: bool,
+    /// Accent conversion switches on while a phone call is connected and back off afterwards. Default ON.
+    #[serde(default = "default_true")]
+    pub phone_accent_on_calls: bool,
+    /// The Phone tab's contacts: (name, number).
+    #[serde(default)]
+    pub phone_contacts: Vec<(String, String)>,
     /// Compact ("collapsed") window: a small always-on-top bar with the main switches. Default OFF (full window);
     /// `#[serde(default)]` keeps older files loading.
     #[serde(default)]
@@ -413,6 +428,11 @@ impl Default for Settings {
             vicidial_api_user: String::new(),
             vicidial_api_pass: String::new(),
             vicidial_agent_user: String::new(),
+            phone_account: sip_phone::Account::default(),
+            phone_password: String::new(),
+            phone_auto_sign_in: false,
+            phone_accent_on_calls: true,
+            phone_contacts: Vec::new(),
             compact_mode: false,
             theme_dark: false,
             start_with_windows: false,

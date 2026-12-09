@@ -224,6 +224,7 @@ impl MainState {
         keepalive: Option<Box<dyn std::any::Any + Send>>,
     ) -> Self {
         let license_token = crate::dpapi::unprotect(&settings.license_key);
+        let phone = phone::PhoneUi::from_settings(&settings);
         Self {
             settings,
             handles,
@@ -240,7 +241,7 @@ impl MainState {
             consecutive_overloaded_ticks: 0,
             show_low_cpu_suggestion: false,
             tab: Tab::Home,
-            phone: phone::PhoneUi::default(),
+            phone,
             transcript_query: String::new(),
             transcript_note: None,
             vici_pass_input: String::new(),
@@ -1433,9 +1434,9 @@ fn update_main(state: &mut MainState, message: Message) {
     }
     match message {
         Message::Scrolled => repaint::whole(), // handled in `update`; here only for completeness
-        Message::Phone(p) => state.phone.update(p),
+        Message::Phone(p) => phone::update(state, p),
         Message::Tick => {
-            state.phone.tick();
+            phone::tick(state);
             // The Call recording tab's list: re-read every 3 s while it is shown (a small folder listing).
             if state.tab == Tab::Recording && !state.settings.compact_mode && state.recordings_read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
                 state.recordings_read_at = Some(std::time::Instant::now());

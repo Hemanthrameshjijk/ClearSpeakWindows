@@ -217,6 +217,8 @@ impl Media {
             '*' => 10,
             '#' => 11,
             'A'..='D' => digit as u8 - b'A' + 12,
+            // Hook flash (RFC 4733 event 16).
+            '!' => 16,
             _ => return false,
         };
         l.dtmf_queue.push_back(event);

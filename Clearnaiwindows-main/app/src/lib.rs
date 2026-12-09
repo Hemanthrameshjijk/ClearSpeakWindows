@@ -61,6 +61,8 @@ pub mod engine;
 #[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
+pub mod phone_host;
+#[cfg(windows)]
 pub mod remote;
 /// Every speaker-side combination on a test call (run by hand: see the file).
 #[cfg(all(windows, test))]

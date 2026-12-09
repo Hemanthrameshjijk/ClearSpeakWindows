@@ -592,6 +592,8 @@ pub struct RemoteLive {
     pub record_signal: std::sync::Mutex<String>,
     /// The Admin Server's say, as the engine last reported it.
     pub server: std::sync::Mutex<crate::ipc::ServerWire>,
+    /// The built-in phone, as the engine last reported it.
+    pub phone: std::sync::Mutex<sip_phone::Snapshot>,
 }
 
 impl RemoteLive {
@@ -603,6 +605,7 @@ impl RemoteLive {
             connected: std::sync::atomic::AtomicBool::new(true),
             shutdown: std::sync::atomic::AtomicBool::new(false),
             recording: Default::default(),
+            phone: Default::default(),
             record_signal: Default::default(),
             server: Default::default(),
         }

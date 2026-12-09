@@ -38,6 +38,8 @@ no-voice-auto = []
 # Portable foundation crate (bypass toggles, ring buffers, metrics). Builds
 # and its unit tests run on every platform.
 dsp-core = { path = "../crates/dsp-core" }
+# Built-in softphone (Phone tab): SIP account, calls, hold, transfer, conference, recording.
+sip-phone = { path = "../crates/sip-phone" }
 aec = { path = "../crates/aec" }
 license = { path = "../crates/license" }
 

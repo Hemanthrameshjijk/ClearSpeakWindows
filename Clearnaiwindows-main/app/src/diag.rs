@@ -61,6 +61,9 @@ fn private_key(key: &str) -> bool {
         || key.contains("password")
         // The dialer's address, API user and password, and the agent's dialer ID.
         || key.starts_with("vicidial_")
+        // The phone account (server, user) and the contacts' numbers.
+        || key == "phone_account"
+        || key == "phone_contacts"
 }
 
 #[cfg(test)]
