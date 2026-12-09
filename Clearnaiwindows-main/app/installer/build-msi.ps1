@@ -19,7 +19,11 @@ param(
     [string]$UtilExt = "WixToolset.Util.wixext",
     [string]$UiExt = "WixToolset.UI.wixext",
     [string]$Wix = "wix",
-    [switch]$WithFormModel
+    [switch]$WithFormModel,
+    # A form_model folder elsewhere (llama-server.exe, its DLLs, one .gguf), for -WithFormModel.
+    [string]$FormModelFrom = "",
+    # The MSI's file name in target\release (default ClearSpeak.msi).
+    [string]$OutName = "ClearSpeak.msi"
 )
 $ErrorActionPreference = "Stop"
 $app = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -63,12 +67,12 @@ foreach ($f in @("FrameProcessorCfg.json", "mel2ppg.ort", "mel2ppg_first.ort", "
 }
 foreach ($f in @("fast_conformer_with_laughter_MatMul_qu8.ort", "vocab.txt")) { Add-File (Find-Asset "assets\asr_models\$f") "asr_models\$f" -Optional }
 if ($WithFormModel) {
-    $fm = Find-Asset "assets\form_model"
+    $fm = if ($FormModelFrom) { $FormModelFrom } else { Find-Asset "assets\form_model" }
     if (-not $fm -or -not (Get-ChildItem $fm -Filter *.gguf)) { throw "-WithFormModel: no assets\form_model with a .gguf" }
     Get-ChildItem $fm -File | ForEach-Object { Add-File $_.FullName ("form_model\" + $_.Name) }
 }
 
-$out = Join-Path $release "ClearSpeak.msi"
+$out = Join-Path $release $OutName
 # A new product code on every build: with the same code (WiX derived it from the package, so two builds of the same
 # version shared it) Windows treats the new MSI as "change the installed copy" and never replaces the files.
 $productCode = "{" + [guid]::NewGuid().ToString().ToUpper() + "}"

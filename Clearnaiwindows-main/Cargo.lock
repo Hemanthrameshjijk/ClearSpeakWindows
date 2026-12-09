@@ -20,7 +20,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
 name = "accent-onnx"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dsp-core",
  "flate2",
@@ -37,7 +37,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aec"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dsp-core",
 ]
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "asr-onnx"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "accent-onnx",
  "dsp-core",
@@ -407,7 +407,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-io"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "dsp-core",
@@ -603,7 +603,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
 name = "bvc-hush"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dsp-core",
  "libloading 0.8.9",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "clearspeak-app"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "accent-onnx",
  "aec",
@@ -1263,7 +1263,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "driver-transport"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "dsp-core",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "dsp-core"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "rtrb",
 ]
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "gender"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "accent-onnx",
  "dsp-core",
@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "installer-ca"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "license",
  "serde_json",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "license"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -3076,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "noise-engine"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "deep_filter",
@@ -4734,7 +4734,7 @@ dependencies = [
 
 [[package]]
 name = "sip-phone"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dsp-core",
  "hound",
@@ -4964,7 +4964,7 @@ dependencies = [
 
 [[package]]
 name = "studio-dsp"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dsp-core",
 ]
@@ -5559,7 +5559,7 @@ dependencies = [
 
 [[package]]
 name = "tse-engine"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dsp-core",
 ]
