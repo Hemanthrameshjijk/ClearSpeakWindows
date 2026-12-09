@@ -61,6 +61,8 @@ struct Line {
     ring_secs: u32,
     /// The agent turned it away (decline, or do not disturb).
     declined: bool,
+    /// The other side ended the call (their BYE or CANCEL).
+    they_ended: bool,
     /// Attended transfer: this call consults a colleague about the caller on that line.
     consult_of: Option<usize>,
     /// Outgoing: the address called (Refer-To of an attended transfer).
@@ -1058,6 +1060,9 @@ impl Core {
             self.say(format!("Line {}: {note}", i + 1));
         }
         self.add_history(l.remote, l.remote_name, direction, secs, ring_secs, note);
+        if let Some(h) = self.history.first_mut() {
+            h.they_ended = l.they_ended;
+        }
         if l.conf && self.lines.iter().filter(|x| x.conf).count() < 2 {
             for j in 0..LINES {
                 self.lines[j].conf = false;
@@ -1081,7 +1086,7 @@ impl Core {
     fn add_history(&mut self, number: String, name: String, direction: Direction, secs: u32, ring_secs: u32, note: String) {
         let id = self.next_record;
         self.next_record += 1;
-        self.history.insert(0, CallRecord { id, number, name, direction, at_secs: now_secs(), secs, ring_secs, note });
+        self.history.insert(0, CallRecord { id, number, name, direction, at_secs: now_secs(), secs, ring_secs, note, they_ended: false });
         self.history.truncate(HISTORY_MAX);
     }
 
@@ -1328,6 +1333,7 @@ impl Core {
                     s.dialogs.remove_dialog(&id);
                 }
                 let Some(i) = self.line_by_call(&id.call_id) else { return };
+                self.lines[i].they_ended = matches!(reason, TerminatedReason::UacBye | TerminatedReason::UasBye | TerminatedReason::UacCancel);
                 let l = &self.lines[i];
                 let note = match reason {
                     TerminatedReason::Timeout => Some("No answer".to_string()),

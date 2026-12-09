@@ -213,6 +213,9 @@ pub struct CallRecord {
     pub ring_secs: u32,
     /// "Busy", "Declined", "Transferred to 1002", "No answer", a recording file...
     pub note: String,
+    /// The other side ended it (they hung up), not the agent.
+    #[serde(default)]
+    pub they_ended: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

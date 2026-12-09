@@ -50,7 +50,7 @@ pub fn logo_with_wordmark<'a>(dark: bool, size: f32) -> Element<'a, Message> {
 }
 
 /// A line icon tinted with `color`.
-fn glyph_icon<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Message> {
+pub(super) fn glyph_icon<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Message> {
     svg(svg::Handle::from_memory(bytes)).width(size).height(size).style(move |_, _| svg::Style { color: Some(color) }).into()
 }
 
@@ -70,7 +70,7 @@ fn chip_colors(kind: ChipKind, dark: bool) -> (Color, Color) {
 }
 
 #[derive(Clone, Copy)]
-enum ChipKind {
+pub(super) enum ChipKind {
     Ok,
     Warn,
     Off,
@@ -86,7 +86,7 @@ fn chip_kind(chip: StatusChip) -> ChipKind {
     }
 }
 
-fn chip<'a>(label: &'a str, kind: ChipKind, dark: bool) -> Element<'a, Message> {
+pub(super) fn chip<'a>(label: &'a str, kind: ChipKind, dark: bool) -> Element<'a, Message> {
     let (bg, fg) = chip_colors(kind, dark);
     container(
         row![text("\u{25CF}").size(8).color(fg), text(label).size(11).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })]
@@ -313,7 +313,7 @@ fn mic_boost_control(state: &MainState, label_size: f32) -> Element<'static, Mes
 }
 
 /// What the license allows on this PC now: nothing before sign-in.
-fn allowed(state: &MainState) -> crate::license_gate::Allowed {
+pub(super) fn allowed(state: &MainState) -> crate::license_gate::Allowed {
     super::feature_allowed(state)
 }
 
@@ -423,7 +423,7 @@ fn disabled_select<'a>(state: &MainState, label: &'a str, value: &'a str) -> Ele
 /// is in the list (a saved device that is unplugged, or the default is not one of `options`).
 /// The microphone picker. The chosen microphone stays shown by its name while it is unplugged (or back under a new
 /// id), instead of an empty box that read "Default microphone" although the default was never used.
-fn mic_select(state: &MainState) -> Element<'static, Message> {
+pub(super) fn mic_select(state: &MainState) -> Element<'static, Message> {
     let options = crate::device_rules::only_virtual(&state.devices.capture, false);
     let selected = match (&state.settings.physical_mic_device_id, &state.settings.physical_mic_name) {
         (Some(id), name) => options
@@ -460,7 +460,7 @@ fn mic_missing_hint(state: &MainState) -> Element<'static, Message> {
     .into()
 }
 
-fn device_select<'a>(
+pub(super) fn device_select<'a>(
     options: Vec<DeviceOption>,
     selected_id: &Option<String>,
     default_id: Option<&str>,
@@ -1606,6 +1606,7 @@ pub fn view_card(state: &MainState) -> Element<'_, Message> {
         logo_with_wordmark(dark, 24.0),
         chip(status.label(), chip_kind(status), dark),
         container(text("")).width(Length::Fill),
+        icon_btn(icons::PHONE, Message::Phone(super::phone::PhoneMsg::ToggleView)),
         icon_btn(icons::GEAR, Message::OpenFullAt(Tab::Advanced)),
         icon_btn(icons::CLOSE, Message::WindowClosed),
     ]
@@ -1945,13 +1946,14 @@ fn password_box<'a>(state: &MainState, p: &super::PasswordPrompt) -> Element<'a,
             .size(14),
     ]
     .spacing(12);
-    if p.wrong {
-        col = col.push(text("Wrong password. Try again.").size(13).color(red()));
+    if let Some(line) = super::password_error_line(state, p) {
+        col = col.push(text(line).size(13).color(red()));
     }
+    let waiting = super::password_wait_left(state).is_some();
     col.push(
         row![
             btn(text("Cancel").size(13)).padding([9, 18]).on_press(Message::CancelPassword).style(style::outline),
-            btn(text("Unlock").size(13).font(bold())).padding([9, 18]).on_press(Message::SubmitPassword).style(style::primary),
+            btn(text("Unlock").size(13).font(bold())).padding([9, 18]).on_press_maybe((!waiting).then_some(Message::SubmitPassword)).style(style::primary),
         ]
         .spacing(10),
     )

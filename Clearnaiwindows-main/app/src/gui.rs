@@ -35,6 +35,7 @@ use std::time::Duration;
 
 mod icons;
 mod phone;
+mod softphone;
 mod style;
 mod tabs;
 
@@ -56,6 +57,8 @@ pub struct Initial {
     pub start_card: bool,
     /// The full window was asked for (tray "Open full window"): show the card with the password box open.
     pub ask_password: bool,
+    /// Started by the engine for an incoming call: the small pop-up at the bottom-right.
+    pub start_popup: bool,
     pub settings: Settings,
     pub handles: EngineHandles,
     pub devices: DeviceList,
@@ -170,6 +173,11 @@ struct MainState {
     password: Option<PasswordPrompt>,
     /// The tab to open once the password is accepted.
     pending_tab: Tab,
+    /// Wrong settings passwords in a row, and the end of the one-minute wait after three.
+    pw_fails: u8,
+    pw_wait_until: Option<std::time::Instant>,
+    /// The last click or key in this window: the admin settings lock again after 5 minutes without one.
+    last_input: std::time::Instant,
     /// The license key being typed on the Profile page, and the result of the last Apply.
     license_input: String,
     /// Activation code typed on the Profile / sign-in page, and whether it is being sent.
@@ -270,6 +278,9 @@ impl MainState {
             unlocked: false,
             password: None,
             pending_tab: Tab::Home,
+            pw_fails: 0,
+            pw_wait_until: None,
+            last_input: std::time::Instant::now(),
             accent_paused_ticks: 0,
             license_input: String::new(),
             activation_input: String::new(),
@@ -564,17 +575,32 @@ const MIN_WINDOW_SIZE: iced::Size = iced::Size::new(480.0, 400.0);
 const BAR_WINDOW_SIZE: iced::Size = iced::Size::new(490.0, 84.0);
 const CARD_WINDOW_SIZE: iced::Size = iced::Size::new(388.0, 660.0);
 
-fn small_size(card: bool) -> iced::Size {
-    if card {
+/// The incoming-call pop-up, and the phone card with its Calls & contacts panel open.
+const POPUP_WINDOW_SIZE: iced::Size = iced::Size::new(372.0, 172.0);
+const PHONE_PANEL_WINDOW_SIZE: iced::Size =
+    iced::Size::new(softphone::CARD_WIDTH + softphone::PANEL_WIDTH + 8.0, 660.0);
+
+/// The small window's shape: the pop-up, the card (wider with the phone panel open) or the bar.
+fn small_size(card: bool, popup: bool, phone_panel: bool) -> iced::Size {
+    if popup {
+        POPUP_WINDOW_SIZE
+    } else if card && phone_panel {
+        PHONE_PANEL_WINDOW_SIZE
+    } else if card {
         CARD_WINDOW_SIZE
     } else {
         BAR_WINDOW_SIZE
     }
 }
 
-fn window_size_and_level(compact: bool, card: bool) -> (iced::Size, iced::window::Level) {
+/// The phone card shows its panel: phone view and the panel switched on.
+fn phone_panel_open(state: &MainState) -> bool {
+    state.settings.phone_view && state.settings.phone_panel
+}
+
+fn window_size_and_level(compact: bool, size: iced::Size) -> (iced::Size, iced::window::Level) {
     if compact {
-        (small_size(card), iced::window::Level::AlwaysOnTop)
+        (size, iced::window::Level::AlwaysOnTop)
     } else {
         (FULL_WINDOW_SIZE, iced::window::Level::Normal)
     }
@@ -602,12 +628,14 @@ fn center_task(size: iced::Size) -> iced::Task<Message> {
     })
 }
 
-/// Where the small window sits: the card in the middle of the screen (the program was clicked), the bar by the tray.
-fn place_small_task(card: bool) -> iced::Task<Message> {
-    if card {
-        center_task(CARD_WINDOW_SIZE)
+/// Where the small window sits: the card in the middle of the screen (the program was clicked), the bar and the
+/// call pop-up by the tray.
+fn place_small_task(state: &MainState) -> iced::Task<Message> {
+    let size = small_size(state.card, state.phone.popup, phone_panel_open(state));
+    if state.card && !state.phone.popup {
+        center_task(size)
     } else {
-        place_panel_task(BAR_WINDOW_SIZE)
+        place_panel_task(size)
     }
 }
 
@@ -628,7 +656,7 @@ fn fit_full_task() -> iced::Task<Message> {
 /// Everything that switches the window between the collapsed bar and the full window: size, always-on-top, title bar,
 /// and where it sits (bottom-right by the tray for the bar, centre of the screen for the full window).
 fn mode_tasks(state: &mut MainState, compact: bool) -> Vec<iced::Task<Message>> {
-    let (size, level) = window_size_and_level(compact, state.card);
+    let (size, level) = window_size_and_level(compact, small_size(state.card, state.phone.popup, phone_panel_open(state)));
     // The bar and the card are fixed-size; the full window can be dragged down to MIN_WINDOW_SIZE.
     let min = if compact { size } else { MIN_WINDOW_SIZE };
     let mut tasks = vec![iced::window::latest().and_then(move |id| {
@@ -642,7 +670,7 @@ fn mode_tasks(state: &mut MainState, compact: bool) -> Vec<iced::Task<Message>> 
         state.decorated = !compact;
         tasks.push(iced::window::latest().and_then(iced::window::toggle_decorations));
     }
-    tasks.push(if compact { place_small_task(state.card) } else { fit_full_task() });
+    tasks.push(if compact { place_small_task(state) } else { fit_full_task() });
     tasks
 }
 
@@ -675,6 +703,92 @@ fn open_full(state: &mut MainState, tab: Tab) -> iced::Task<Message> {
         return iced::Task::batch(mode_tasks(state, false));
     }
     iced::Task::none()
+}
+
+/// Three wrong settings passwords, then a one-minute wait; unlocked settings lock again after 5 idle minutes.
+const PASSWORD_TRIES: u8 = 3;
+const PASSWORD_WAIT: Duration = Duration::from_secs(60);
+const ADMIN_IDLE_LOCK: Duration = Duration::from_secs(5 * 60);
+
+/// Seconds left of the wait after too many wrong passwords.
+fn password_wait_left(state: &MainState) -> Option<u64> {
+    let left = state.pw_wait_until?.saturating_duration_since(std::time::Instant::now());
+    (!left.is_zero()).then(|| left.as_secs() + 1)
+}
+
+/// The line under the password box: the wait, or how many tries are left.
+fn password_error_line(state: &MainState, p: &PasswordPrompt) -> Option<String> {
+    if let Some(s) = password_wait_left(state) {
+        return Some(format!("Too many wrong tries. Try again in {s} s."));
+    }
+    if !p.wrong {
+        return None;
+    }
+    Some(match PASSWORD_TRIES.saturating_sub(state.pw_fails) {
+        1 => "Wrong password. 1 try left before a 1-minute wait.".to_string(),
+        n => format!("Wrong password. {n} tries left before a 1-minute wait."),
+    })
+}
+
+/// Brings the window to the front.
+fn front_task() -> iced::Task<Message> {
+    iced::window::latest().and_then(|id| {
+        iced::Task::batch([iced::window::set_mode(id, iced::window::Mode::Windowed), iced::window::minimize(id, false), iced::window::gain_focus(id)])
+    })
+}
+
+/// Turns this window into the incoming-call pop-up (remembering the shape to go back to).
+fn show_popup(state: &mut MainState) -> Vec<iced::Task<Message>> {
+    if !state.phone.popup {
+        if state.settings.compact_mode {
+            state.phone.popup_return = Some((state.card, state.settings.phone_view));
+        } else {
+            state.phone.popup_return = Some((true, true));
+        }
+        state.unlocked = false;
+        state.password = None;
+        state.phone.admin_pending = false;
+        state.phone.popup = true;
+    }
+    state.card = true;
+    state.settings.compact_mode = true;
+    let mut tasks = mode_tasks(state, true);
+    tasks.push(front_task());
+    tasks
+}
+
+/// The Form panel's "Save to call": the agent's answers saved as the checked form of the call's recording.
+fn save_live_form(state: &mut MainState) {
+    let Some(lf) = state.live_form.as_ref() else { return };
+    let note = if lf.in_call {
+        "Save it after the call ends (the recording is still running).".to_string()
+    } else if let Some(at) = lf.recorded_at {
+        let dir = crate::setup::app_data_dir().join("transcripts");
+        match crate::transcript_files::recent_recordings(&dir, 5).into_iter().find(|r| r.modified >= at - Duration::from_secs(5)) {
+            Some(r) => {
+                let shown = crate::call_form::Shown {
+                    path: crate::call_form::form_path(&r.path),
+                    status: "done".into(),
+                    reviewed: true,
+                    error: None,
+                    rows: lf.form.iter().map(|f| (f.key.clone(), f.label.clone(), lf.value(&f.key))).collect(),
+                    options: lf.form.iter().map(|f| f.options.clone()).collect(),
+                };
+                match crate::call_form::save_shown(&shown, &lf.form) {
+                    Ok(()) => {
+                        crate::log_info!("[action] call form saved to the call (phone panel)");
+                        state.recordings_read_at = None;
+                        "Saved to the call.".to_string()
+                    }
+                    Err(e) => format!("Could not save: {e}"),
+                }
+            }
+            None => "The call's recording is not ready yet. Try again in a moment.".to_string(),
+        }
+    } else {
+        "This call was not recorded, so there is nothing to save it to. Use Copy all.".to_string()
+    };
+    state.phone.form_note = Some((note, std::time::Instant::now()));
 }
 
 /// The engine is the only writer of `settings.json`: send it the window's settings and it saves them.
@@ -805,7 +919,7 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
             let mut tasks = Vec::new();
             // Opened from the tray as the quick panel: put it by the tray (bottom-right), once.
             if std::mem::take(&mut state.place_panel) {
-                tasks.push(place_small_task(state.card));
+                tasks.push(place_small_task(state));
                 if state.password.is_some() {
                     tasks.push(iced::widget::operation::focus(PASSWORD_FIELD_ID));
                 }
@@ -820,6 +934,8 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
                 use crate::ipc::ShowMode;
                 if mode == ShowMode::Full {
                     tasks.push(open_full(state, Tab::Home));
+                } else if mode == ShowMode::Popup {
+                    tasks.extend(show_popup(state));
                 } else {
                     // Not signed in: the bar has nothing to switch yet, so open the card with the sign-in screen.
                     let card = mode == ShowMode::Card || tabs::needs_sign_in(state);
@@ -833,7 +949,7 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
                         persist(&state.settings);
                         tasks.extend(mode_tasks(state, true));
                     } else {
-                        tasks.push(place_small_task(state.card));
+                        tasks.push(place_small_task(state));
                     }
                 }
                 tasks.push(iced::window::latest().and_then(|id| {
@@ -845,7 +961,72 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
                 }));
             }
             update_main(state, message);
+            softphone::tick(state);
+            // A call rings while this window is open: the pop-up (or the phone card to the front).
+            if std::mem::take(&mut state.phone.ring_started) && state.settings.phone_popup {
+                if state.settings.compact_mode && state.card && state.settings.phone_view && !state.phone.popup {
+                    tasks.push(front_task());
+                } else if state.settings.compact_mode && state.password.is_none() && !state.phone.popup {
+                    crate::log_info!("[phone] incoming call: showing the pop-up");
+                    tasks.extend(show_popup(state));
+                }
+            }
+            // The admin settings (and the full window) lock again after 5 minutes without a click or a key.
+            if state.unlocked && state.last_input.elapsed() >= ADMIN_IDLE_LOCK && !state.handles.server().no_password {
+                crate::log_info!("[settings] locked again after 5 minutes without use");
+                state.unlocked = false;
+                if state.phone.page == phone::Page::Admin {
+                    state.phone.page = phone::Page::Settings;
+                }
+                if !state.settings.compact_mode {
+                    state.settings.compact_mode = true;
+                    state.card = true;
+                    persist(&state.settings);
+                    tasks.extend(mode_tasks(state, true));
+                }
+            }
             return iced::Task::batch(tasks);
+        }
+    }
+    if let Screen::Main(state) = screen {
+        state.last_input = std::time::Instant::now();
+    }
+    if let Message::Phone(p) = &message {
+        if let Screen::Main(state) = screen {
+            match p {
+                // Closing the pop-up that was started for the call closes the window (the engine keeps running).
+                phone::PhoneMsg::DismissPopup if state.phone.popup && state.phone.popup_return.is_none() => terminate_process(),
+                phone::PhoneMsg::AdminSettings => {
+                    if !state.unlocked && state.handles.server().no_password {
+                        state.unlocked = true;
+                    }
+                    if state.unlocked {
+                        state.phone.page = phone::Page::Admin;
+                        return iced::Task::none();
+                    }
+                    state.password = Some(PasswordPrompt::default());
+                    state.phone.admin_pending = true;
+                    return iced::widget::operation::focus(PASSWORD_FIELD_ID);
+                }
+                phone::PhoneMsg::LockAdmin => {
+                    state.unlocked = false;
+                    state.phone.page = phone::Page::Settings;
+                    return iced::Task::none();
+                }
+                phone::PhoneMsg::SaveLiveForm => {
+                    save_live_form(state);
+                    return iced::Task::none();
+                }
+                p if p.changes_shape() => {
+                    let p = p.clone();
+                    phone::update(state, p);
+                    state.settings.compact_mode = true;
+                    let mut tasks = mode_tasks(state, true);
+                    tasks.push(front_task());
+                    return iced::Task::batch(tasks);
+                }
+                _ => {}
+            }
         }
     }
     if matches!(message, Message::DragWindow) {
@@ -869,17 +1050,34 @@ fn update(screen: &mut Screen, message: Message) -> iced::Task<Message> {
     if matches!(message, Message::CancelPassword) {
         if let Screen::Main(state) = screen {
             state.password = None;
+            state.phone.admin_pending = false;
         }
         return iced::Task::none();
     }
     if matches!(message, Message::SubmitPassword) {
         if let Screen::Main(state) = screen {
+            if password_wait_left(state).is_some() {
+                return iced::Task::none();
+            }
             let hash = state.handles.server().password_hash;
             let ok = state.password.as_ref().is_some_and(|p| crate::ui_logic::settings_password_ok_with(&p.input, &hash));
             if ok {
                 state.unlocked = true;
+                state.pw_fails = 0;
+                if std::mem::take(&mut state.phone.admin_pending) {
+                    state.password = None;
+                    state.phone.page = phone::Page::Admin;
+                    crate::log_info!("[settings] admin settings unlocked");
+                    return iced::Task::none();
+                }
                 let tab = state.pending_tab;
                 return open_full(state, tab);
+            }
+            state.pw_fails += 1;
+            crate::log_info!("[settings] wrong settings password ({} in a row)", state.pw_fails);
+            if state.pw_fails >= PASSWORD_TRIES {
+                state.pw_fails = 0;
+                state.pw_wait_until = Some(std::time::Instant::now() + PASSWORD_WAIT);
             }
             if let Some(p) = &mut state.password {
                 p.input.clear();
@@ -2625,6 +2823,10 @@ fn view(screen: &Screen) -> Element<'_, Message> {
     match screen {
         Screen::Setup(setup) => view_setup(setup),
         Screen::Main(state) if !state.settings.compact_mode && tabs::needs_sign_in(state) => tabs::view_sign_in(state),
+        Screen::Main(state) if state.settings.compact_mode && state.phone.popup => softphone::view(state),
+        Screen::Main(state) if state.settings.compact_mode && state.card && state.settings.phone_view && !tabs::needs_sign_in(state) => {
+            softphone::view(state)
+        }
         Screen::Main(state) if state.settings.compact_mode && state.card => tabs::view_card(state),
         Screen::Main(state) if state.settings.compact_mode && tabs::needs_sign_in(state) => tabs::view_bar_sign_in(state),
         Screen::Main(state) if state.settings.compact_mode => tabs::view_bar(state),
@@ -2667,9 +2869,11 @@ fn subscription(screen: &Screen) -> Subscription<Message> {
 pub fn run(initial: Initial) -> iced::Result {
     // This PC's identity for the license check is read in the background (takes a second or two).
     crate::device_id::start_reading();
-    let (start_size, start_level) = window_size_and_level(initial.settings.compact_mode, initial.start_card);
-    let start_compact = initial.settings.compact_mode;
-    let start_card = initial.start_card;
+    let start_popup = initial.start_popup;
+    let start_compact = initial.settings.compact_mode || start_popup;
+    let start_card = initial.start_card || start_popup;
+    let phone_panel = initial.settings.phone_view && initial.settings.phone_panel;
+    let (start_size, start_level) = window_size_and_level(start_compact, small_size(start_card, start_popup, phone_panel));
     let cell = RefCell::new(Some(initial));
     iced::application(
         move || {
@@ -2701,8 +2905,12 @@ pub fn run(initial: Initial) -> iced::Result {
                 })
             } else {
                 let mut main = MainState::new(initial.settings, initial.handles, initial.devices, warnings, initial.keepalive);
-                main.place_panel = initial.panel_at_start;
-                main.card = initial.start_card;
+                main.place_panel = initial.panel_at_start || initial.start_popup;
+                main.card = initial.start_card || initial.start_popup;
+                if initial.start_popup {
+                    main.phone.popup = true;
+                    main.settings.compact_mode = true;
+                }
                 if initial.ask_password {
                     main.password = Some(PasswordPrompt::default());
                 }
@@ -2735,7 +2943,7 @@ pub fn run(initial: Initial) -> iced::Result {
         transparent: true,
         min_size: Some(if start_compact { start_size } else { MIN_WINDOW_SIZE }),
         // The card and the full window open in the middle of the screen; the tray's bar is placed by the tray.
-        position: if start_compact && !start_card { iced::window::Position::Default } else { iced::window::Position::Centered },
+        position: if start_compact && (!start_card || start_popup) { iced::window::Position::Default } else { iced::window::Position::Centered },
         ..Default::default()
     })
     .run()

@@ -105,6 +105,8 @@ fn three_phones() {
     assert_eq!(last_call(&s).direction, Direction::Outgoing);
     assert!(last_call(&s).secs >= 1, "talk time counted");
     assert_eq!(last_call(&bob.snapshot()).direction, Direction::Incoming);
+    assert!(!last_call(&bob.snapshot()).they_ended, "Bob hung up himself");
+    assert!(last_call(&s).they_ended, "Alice sees that Bob hung up");
 
     // --- Do not disturb ---
     bob.send(Command::SetDnd(true));

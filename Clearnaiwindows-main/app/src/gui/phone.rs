@@ -59,7 +59,118 @@ pub enum PhoneMsg {
     AccountTransport(Transport),
     SignIn,
     SignOut,
+
+    // The phone card (softphone view of the small window), its panel, sheets and pages.
+    /// Switch the small window between the voice card and the phone card.
+    ToggleView,
+    /// Show / hide the Calls & contacts panel beside the phone card.
+    TogglePanel,
+    PanelTab(PanelTab),
+    Search(String),
+    Filter(Filter),
+    SeeAll,
+    OpenSheet(Sheet),
+    CloseSheet,
+    /// Answer / decline the call ringing on this line.
+    Answer(usize),
+    Decline(usize),
+    TransferTo(String),
+    /// From the contacts during a call: the transfer sheet with this number filled in.
+    QuickTransfer(String),
+    TransferNow,
+    /// Attended transfer: call the colleague first, then complete or cancel.
+    TalkFirst,
+    CompleteTransfer,
+    CancelConsult,
+    /// The Call ended screen: back to the dial pad now.
+    NextCall,
+    Retry,
+    ShowPage(Page),
+    TogglePopup(bool),
+    TestMic,
+    PlayTest,
+    /// The pop-up: open the phone card / close the pop-up.
+    ExpandPopup,
+    DismissPopup,
+    ContactGroup(String),
+    AccountOpus(bool),
+    ToggleSipOpen,
+    SaveLiveForm,
+    /// The settings page's "Admin settings": the password sheet, then the admin page.
+    AdminSettings,
+    LockAdmin,
+    ToggleDark,
 }
+
+/// The phone card's screens besides the phone itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    #[default]
+    Phone,
+    Settings,
+    Admin,
+}
+
+/// A sheet sliding up over the phone card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sheet {
+    #[default]
+    None,
+    Accent,
+    Transfer,
+    Keypad,
+    More,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelTab {
+    #[default]
+    History,
+    Contacts,
+    Form,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Answered,
+    Missed,
+    Outgoing,
+}
+
+impl Filter {
+    pub const ALL: [Filter; 4] = [Filter::All, Filter::Answered, Filter::Missed, Filter::Outgoing];
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::Answered => "Answered",
+            Filter::Missed => "Missed",
+            Filter::Outgoing => "Outgoing",
+        }
+    }
+    /// Missed takes the declined calls too.
+    pub fn keeps(self, d: Direction) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Answered => d == Direction::Incoming,
+            Filter::Missed => matches!(d, Direction::Missed | Direction::Declined),
+            Filter::Outgoing => d == Direction::Outgoing,
+        }
+    }
+}
+
+impl PhoneMsg {
+    /// Messages that change the window's shape (the caller resizes and places it after).
+    pub fn changes_shape(&self) -> bool {
+        matches!(self, PhoneMsg::ToggleView | PhoneMsg::TogglePanel | PhoneMsg::ExpandPopup | PhoneMsg::DismissPopup)
+    }
+}
+
+/// How long the Call ended screen stays before the dial pad comes back.
+pub const ENDED_FOR: Duration = Duration::from_secs(5);
+/// "Test mic" shows the level this long.
+pub const MIC_TEST_FOR: Duration = Duration::from_secs(6);
 
 /// What only the window keeps: the number being typed, the line in front, the account form.
 #[derive(Debug, Clone, Default)]
@@ -81,20 +192,53 @@ pub struct PhoneUi {
     /// Slider positions (percent).
     pub mic_volume: f32,
     pub speaker_volume: f32,
+
+    // The phone card.
+    pub page: Page,
+    pub sheet: Sheet,
+    pub transfer_to: String,
+    pub panel_tab: PanelTab,
+    pub search: String,
+    pub filter: Filter,
+    /// History shows every call instead of today's.
+    pub see_all: bool,
+    /// The call that just ended (for the Call ended screen / the pop-up) and when.
+    pub ended: Option<(sip_phone::CallRecord, Instant)>,
+    /// The next history id not yet seen (None before the first snapshot).
+    history_next: Option<u64>,
+    /// A call started ringing since the window last looked (taken by `gui::update`).
+    pub ring_started: bool,
+    was_ringing: bool,
+    pub mic_test_until: Option<Instant>,
+    pub new_contact_group: String,
+    pub form_note: Option<(String, Instant)>,
+    /// Admin page: the phone account section is open.
+    pub sip_open: bool,
+    /// The settings password was asked for the admin page (not the full window).
+    pub admin_pending: bool,
+    /// This window is the incoming-call pop-up; `popup_return` is the (card, phone view) to go back to when it was
+    /// opened over an existing window, None when the window was started as the pop-up.
+    pub popup: bool,
+    pub popup_return: Option<(bool, bool)>,
+    /// The last few call levels, for the waveform (newest last).
+    pub levels: std::collections::VecDeque<f32>,
+    /// The ended call's recording (WAV path) once found, and how many ticks it was looked for.
+    pub ended_recording: Option<std::path::PathBuf>,
+    pub ended_looked: u32,
 }
 
 impl PhoneUi {
     pub fn from_settings(s: &crate::settings::Settings) -> Self {
         let mut account = s.phone_account.clone();
         account.password = crate::dpapi::unprotect(&s.phone_password);
-        Self { account, mic_volume: 100.0, speaker_volume: 100.0, ..Default::default() }
+        Self { account, mic_volume: 100.0, speaker_volume: 100.0, new_contact_group: crate::settings::CONTACT_GROUPS[2].into(), ..Default::default() }
     }
 
-    fn line(&self, i: usize) -> sip_phone::LineSnap {
+    pub fn line(&self, i: usize) -> sip_phone::LineSnap {
         self.snap.lines.get(i).cloned().unwrap_or_default()
     }
 
-    fn say(&mut self, t: impl Into<String>) {
+    pub fn say(&mut self, t: impl Into<String>) {
         self.note = Some((t.into(), Instant::now()));
     }
 }
@@ -124,9 +268,49 @@ pub fn tick(state: &mut MainState) {
     if snap.lines.get(p.active).is_none_or(|l| !matches!(l.state, LineState::Connected | LineState::Held)) {
         p.transfer_mode = false;
     }
+    // A call ended: the Call ended screen (not for history already there when the window opened).
+    let newest = snap.history.first().map(|h| h.id);
+    match (p.history_next, newest) {
+        (None, _) => p.history_next = Some(newest.map_or(0, |n| n + 1)),
+        (Some(next), Some(n)) if n >= next => {
+            p.history_next = Some(n + 1);
+            if !snap.any_call() {
+                p.ended = snap.history.first().cloned().map(|h| (h, Instant::now()));
+                p.ended_recording = None;
+                p.ended_looked = 0;
+                p.sheet = Sheet::None;
+            }
+        }
+        _ => {}
+    }
+    if snap.any_call() {
+        p.ended = None;
+    } else if !p.popup && p.ended.as_ref().is_some_and(|(_, t)| t.elapsed() >= ENDED_FOR) {
+        p.ended = None;
+    }
+    let ringing = snap.ringing_line().is_some();
+    if ringing && !p.was_ringing {
+        p.ring_started = true;
+    }
+    p.was_ringing = ringing;
+    // The transfer sheet closes with the call it was for.
+    if p.sheet == Sheet::Transfer && !snap.talking() {
+        p.sheet = Sheet::None;
+    }
+    let level = snap.lines.get(p.active).map_or(0.0, |l| l.level).max(snap.mic_level);
+    if p.levels.len() >= 23 {
+        p.levels.pop_front();
+    }
+    p.levels.push_back(if snap.talking() { level } else { 0.0 });
     p.snap = snap;
     if p.note.as_ref().is_some_and(|(_, t)| t.elapsed() >= NOTE_FOR) {
         p.note = None;
+    }
+    if p.form_note.as_ref().is_some_and(|(_, t)| t.elapsed() >= NOTE_FOR) {
+        p.form_note = None;
+    }
+    if p.mic_test_until.is_some_and(|t| Instant::now() >= t) {
+        p.mic_test_until = None;
     }
 }
 
@@ -236,8 +420,9 @@ pub fn update(state: &mut MainState, msg: PhoneMsg) {
             } else {
                 p.new_contact_name.clear();
                 p.new_contact_number.clear();
-                state.settings.phone_contacts.push((name, number));
-                state.settings.phone_contacts.sort_by_key(|(n, _)| n.to_lowercase());
+                let group = p.new_contact_group.clone();
+                state.settings.phone_contacts.push(crate::settings::PhoneContact { name, number, group });
+                state.settings.phone_contacts.sort_by_key(|c| c.name.to_lowercase());
                 super::persist(&state.settings);
             }
         }
@@ -277,7 +462,146 @@ pub fn update(state: &mut MainState, msg: PhoneMsg) {
             state.settings.phone_auto_sign_in = false;
             super::persist(&state.settings);
         }
+        ToggleView => {
+            state.settings.phone_view = !state.settings.phone_view;
+            p.page = Page::Phone;
+            p.sheet = Sheet::None;
+            super::persist(&state.settings);
+        }
+        TogglePanel => {
+            state.settings.phone_panel = !state.settings.phone_panel;
+            super::persist(&state.settings);
+        }
+        PanelTab(t) => p.panel_tab = t,
+        Search(s) => p.search = s.chars().take(40).collect(),
+        Filter(f) => p.filter = f,
+        SeeAll => p.see_all = !p.see_all,
+        OpenSheet(s) => {
+            if s == Sheet::Transfer {
+                p.transfer_to.clear();
+            }
+            p.sheet = if p.sheet == s { Sheet::None } else { s };
+        }
+        CloseSheet => p.sheet = Sheet::None,
+        Answer(i) => {
+            p.active = i;
+            p.ended = None;
+            send(Command::Answer { line: i });
+        }
+        Decline(i) => send(Command::Hangup { line: i }),
+        TransferTo(s) => p.transfer_to = s.chars().take(64).collect(),
+        QuickTransfer(n) => {
+            p.transfer_to = n;
+            p.sheet = Sheet::Transfer;
+            p.page = Page::Phone;
+        }
+        TransferNow | TalkFirst => {
+            let target = p.transfer_to.trim().to_string();
+            if target.is_empty() {
+                p.say("Type the extension or number");
+                return;
+            }
+            if !talking {
+                p.say("Transfer works during a call");
+                return;
+            }
+            if matches!(msg, TransferNow) {
+                send(Command::Transfer { line: a, target });
+            } else {
+                // The caller waits on hold while the colleague is called on a free line.
+                send(Command::Consult { line: a, target });
+            }
+            p.sheet = Sheet::None;
+            p.transfer_to.clear();
+        }
+        CompleteTransfer => {
+            if let Some(i) = consult_line(&p.snap) {
+                send(Command::CompleteTransfer { line: i });
+            }
+        }
+        CancelConsult => {
+            if let Some(i) = consult_line(&p.snap) {
+                send(Command::CancelConsult { line: i });
+            }
+        }
+        NextCall => {
+            p.ended = None;
+            p.dial.clear();
+        }
+        Retry => send(Command::Retry),
+        ShowPage(pg) => {
+            p.page = pg;
+            p.sheet = Sheet::None;
+        }
+        TogglePopup(on) => {
+            state.settings.phone_popup = on;
+            super::persist(&state.settings);
+        }
+        TestMic => p.mic_test_until = Some(Instant::now() + MIC_TEST_FOR),
+        PlayTest => {
+            if !play_test_tone() {
+                p.say("Could not play the test sound");
+            }
+        }
+        ExpandPopup => {
+            p.popup = false;
+            p.popup_return = None;
+            p.ended = None;
+            state.settings.phone_view = true;
+            state.card = true;
+            super::persist(&state.settings);
+        }
+        DismissPopup => {
+            p.popup = false;
+            p.ended = None;
+            if let Some((card, view)) = p.popup_return.take() {
+                state.card = card;
+                state.settings.phone_view = view;
+            }
+        }
+        ContactGroup(g) => p.new_contact_group = g,
+        AccountOpus(on) => p.account.opus = on,
+        ToggleSipOpen => p.sip_open = !p.sip_open,
+        SaveLiveForm => {} // handled in `gui::update_main` (it owns the live form)
+        AdminSettings | LockAdmin => {} // handled in `gui::update` (the password)
+        ToggleDark => {
+            state.settings.theme_dark = !state.settings.theme_dark;
+            super::persist(&state.settings);
+        }
     }
+}
+
+/// The line calling a colleague in an attended transfer, if any.
+pub fn consult_line(s: &Snapshot) -> Option<usize> {
+    s.lines.iter().position(|l| l.consult_of.is_some() && l.state != LineState::Idle)
+}
+
+/// One second of a soft 660 Hz tone on the Windows default output ("Play test").
+fn play_test_tone() -> bool {
+    let rate = 16_000u32;
+    let n = rate as usize;
+    let mut data = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let fade = ((i.min(n - i)) as f32 / 800.0).min(1.0);
+        let v = (i as f32 * 660.0 * std::f32::consts::TAU / rate as f32).sin() * 0.25 * fade;
+        data.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+    }
+    let mut wav = Vec::with_capacity(44 + data.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    let path = std::env::temp_dir().join("clearspeak-speaker-test.wav");
+    std::fs::write(&path, wav).is_ok() && crate::voice_test::play(&path)
 }
 
 fn call_or_answer(p: &mut PhoneUi) {
@@ -633,6 +957,7 @@ fn history<'a>(p: &'a PhoneUi, t: &style::Tokens) -> Element<'a, Message> {
             Direction::Outgoing => ("\u{2197} Out", t.primary),
             Direction::Incoming => ("\u{2199} In", t.success),
             Direction::Missed => ("\u{2715} Missed", t.danger),
+            Direction::Declined => ("\u{2715} Declined", t.warning),
         };
         let mut detail = vec![when(h.at_secs)];
         if h.secs > 0 {
@@ -664,15 +989,28 @@ fn contacts<'a>(state: &'a MainState, t: &style::Tokens) -> Element<'a, Message>
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let mut col = column![add].spacing(10);
+    let groups: Vec<String> = crate::settings::CONTACT_GROUPS.iter().map(|g| g.to_string()).collect();
+    let group = row![
+        text("Group").size(13).color(t.muted),
+        iced::widget::pick_list(groups, Some(p.new_contact_group.clone()), |g| m(PhoneMsg::ContactGroup(g))).padding([6, 10]).text_size(13).style(style::select),
+        text("Short extensions (up to 6 digits) show whether the colleague is free.").size(11).color(t.muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let mut col = column![add, group].spacing(10);
     if state.settings.phone_contacts.is_empty() {
         col = col.push(text("No contacts yet. Add a name and number above.").size(13).color(t.muted));
     }
-    for (i, (name, number)) in state.settings.phone_contacts.iter().enumerate() {
+    for (i, c) in state.settings.phone_contacts.iter().enumerate() {
         col = col.push(
             row![
-                column![text(name.as_str()).size(14).font(bold()), text(number.as_str()).size(12).color(t.muted)].spacing(2).width(Length::Fill),
-                btn(text("Call").size(12)).padding([4, 12]).on_press(m(PhoneMsg::CallNumber(number.clone()))).style(style::outline),
+                column![
+                    text(c.name.as_str()).size(14).font(bold()),
+                    text(format!("{} \u{00B7} {}", c.number, c.group)).size(12).color(t.muted)
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                btn(text("Call").size(12)).padding([4, 12]).on_press(m(PhoneMsg::CallNumber(c.number.clone()))).style(style::outline),
                 btn(text("Remove").size(12)).padding([4, 10]).on_press(m(PhoneMsg::RemoveContact(i))).style(style::text_button),
             ]
             .spacing(8)
@@ -716,6 +1054,17 @@ fn account<'a>(p: &'a PhoneUi, t: &style::Tokens) -> Element<'a, Message> {
         field("Server", "pbx.example.com or 10.0.0.5:5060", &a.server, false, PhoneMsg::AccountServer),
         field("Password", "SIP password", &a.password, true, PhoneMsg::AccountPassword),
         transports,
+        row![
+            column![
+                text("Opus (HD voice)").size(13),
+                text("Clearer calls when the PBX has it; G.711 is always offered too.").size(11).color(t.muted)
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(a.opus).on_toggle(|on| m(PhoneMsg::AccountOpus(on))).size(22).style(style::toggle),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
         row![text(reg_text).size(13).color(color).width(Length::Fill), action].spacing(10).align_y(Alignment::Center),
         text("Saved on this PC (the password encrypted). ClearSpeak signs in again by itself when it starts.").size(12).color(t.muted),
     ]

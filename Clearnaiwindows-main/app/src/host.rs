@@ -323,8 +323,15 @@ impl AutoRecord {
             let app = apps.iter().find(|a| crate::call_session::is_softphone(a)).or(apps.first()).map_or("the call app", |a| a.as_str());
             line.push_str(&format!(" The caller is captured from {app} directly (no second cable needed)."));
         }
+        // The built-in phone: a call that is answered (talking or on hold) is recorded, with the caller's number.
+        let phone = host.phone.as_ref().map(|p| p.snapshot()).unwrap_or_default();
+        let phone_line = phone.lines.iter().find(|l| l.state == sip_phone::LineState::Connected).or_else(|| phone.lines.iter().find(|l| l.state == sip_phone::LineState::Held));
+        if on && phone_line.is_some() {
+            line = "ClearSpeak phone: call in progress.".into();
+        }
         *host.record_signal.lock().unwrap() = line;
         let actions = self.session.tick(&crate::call_session::Inputs {
+            phone: phone_line.map(|l| crate::call_session::PhoneCall { number: &l.remote, held: phone.all_held() }),
             record_calls: on,
             mic_events: if eyebeam { &softphone_events } else { &all_events },
             mic_in_call: calls.line(eyebeam).open(),
@@ -738,6 +745,7 @@ fn open_window(mode: ipc::ShowMode) {
         ipc::ShowMode::Panel => "--panel",
         ipc::ShowMode::Card => "--card",
         ipc::ShowMode::Full => "--full",
+        ipc::ShowMode::Popup => "--popup",
     };
     if let Err(e) = std::process::Command::new(&ui).arg(arg).spawn() {
         crate::log_error!("[clearspeakrt] could not open the window ({}): {e}", ui.display());
@@ -1188,10 +1196,17 @@ pub fn run_engine() {
         phone: crate::phone_host::start(),
     });
 
-    // The built-in phone: saved account, callers to the speaker, accent on for calls.
+    // The built-in phone: saved account, callers through the call audio path, colleagues' status, the incoming-call
+    // pop-up, accent on for calls.
     if let Some(phone) = host.phone.clone() {
-        let h2 = host.clone();
-        crate::phone_host::spawn_worker(phone, host.handles.clone(), move || h2.settings.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        let (h2, h3) = (host.clone(), host.clone());
+        crate::phone_host::spawn_worker(
+            phone,
+            host.handles.clone(),
+            move || h2.settings.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            move || !h3.writers.lock().unwrap_or_else(|p| p.into_inner()).is_empty(),
+            || open_window(ipc::ShowMode::Popup),
+        );
     }
 
     // Accent voice "Auto": male / female detection picks the matching voice (see `voice_auto`).

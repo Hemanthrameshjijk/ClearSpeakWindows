@@ -69,6 +69,7 @@ pub fn take_show_request() -> Option<ShowMode> {
         1 => Some(ShowMode::Full),
         2 => Some(ShowMode::Panel),
         3 => Some(ShowMode::Card),
+        4 => Some(ShowMode::Popup),
         _ => None,
     }
 }
@@ -80,6 +81,7 @@ pub fn launch_mode() -> Option<ShowMode> {
         "--panel" => Some(ShowMode::Panel),
         "--card" => Some(ShowMode::Card),
         "--full" => Some(ShowMode::Full),
+        "--popup" => Some(ShowMode::Popup),
         _ => None,
     })
 }
@@ -537,6 +539,7 @@ fn connect_and_mirror() -> Option<Connected> {
             panel_at_start: false,
             start_card: false,
             ask_password: false,
+            start_popup: false,
         },
     })
 }
@@ -556,6 +559,7 @@ fn show_event_name(mode: ShowMode) -> Vec<u16> {
         ShowMode::Panel => "Local\\ClearSpeak-window-show-panel",
         ShowMode::Card => "Local\\ClearSpeak-window-show-card",
         ShowMode::Full => "Local\\ClearSpeak-window-show-full",
+        ShowMode::Popup => "Local\\ClearSpeak-window-show-popup",
     };
     name.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -572,7 +576,7 @@ fn signal_existing_window(mode: ShowMode) {
 
 /// The first window: listen for [`signal_existing_window`].
 fn start_show_listener() {
-    for (mode, code) in [(ShowMode::Full, 1u8), (ShowMode::Panel, 2u8), (ShowMode::Card, 3u8)] {
+    for (mode, code) in [(ShowMode::Full, 1u8), (ShowMode::Panel, 2u8), (ShowMode::Card, 3u8), (ShowMode::Popup, 4u8)] {
         let name = show_event_name(mode);
         let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
         if h == 0 {
@@ -623,5 +627,6 @@ pub fn run_window() -> iced::Result {
     initial.panel_at_start = true;
     initial.start_card = !matches!(mode, Some(ShowMode::Panel));
     initial.ask_password = matches!(mode, Some(ShowMode::Full));
+    initial.start_popup = matches!(mode, Some(ShowMode::Popup));
     crate::gui::run(initial)
 }

@@ -140,6 +140,10 @@ pub struct LiveAudioSwitcher {
     caller_from_app: Arc<std::sync::atomic::AtomicU32>,
     /// The call app process whose sound could not be copied (reported to the Admin Server once per process).
     app_capture_failed: std::sync::atomic::AtomicU32,
+    /// A built-in phone call feeds the caller path (`set_phone_caller`): the cable / app capture waits meanwhile.
+    phone_caller: std::sync::atomic::AtomicBool,
+    /// The call audio source chosen in settings, restarted when the phone call ends.
+    speaker_source_id: Mutex<Option<String>>,
 
     mic_in_swap: SwapConsumer,
     mic_out_swap: SwapProducer,
@@ -178,6 +182,32 @@ impl LiveAudioSwitcher {
         let old = std::mem::replace(&mut *slot.lock().unwrap(), new);
         if let Some(old) = old {
             old.stop();
+        }
+    }
+
+    /// (Re)starts the render of the caller path on `device_id` (None = the real default speaker).
+    fn start_speaker_render(&self, device_id: Option<String>) {
+        let t = Instant::now();
+        let (producer, consumer) = make_ring_buffer(2.0);
+        let started = match device_id.as_deref() {
+            Some(id) => HardwareRender::start_on_device_id(id, consumer, self.speaker_counters.clone()),
+            None => match real_speaker_output(None) {
+                Some(id) => HardwareRender::start_on_device_id(&id, consumer, self.speaker_counters.clone()),
+                None => HardwareRender::start_default(consumer, self.speaker_counters.clone()),
+            },
+        };
+        match started {
+            Ok(render) => {
+                *self.speaker_out_swap.lock().unwrap() = Some(producer);
+                Self::stop_and_replace_render(&self.speaker_render, Some(render));
+                log_switch("call audio output", device_id.as_deref(), t);
+            }
+            Err(e) => {
+                crate::log_error!(
+                    "[clearspeakrt] failed to switch real speaker output live to {device_id:?} \
+                     ({e:#}); the previous speaker output (if any) keeps running."
+                );
+            }
         }
     }
 
@@ -267,6 +297,10 @@ impl LiveDeviceSwitcher for LiveAudioSwitcher {
     /// selected" at boot) - the speaker pipeline thread keeps running but
     /// has nothing to read from.
     fn set_virtual_speaker_source(&self, device_id: Option<String>) {
+        *self.speaker_source_id.lock().unwrap() = device_id.clone();
+        if self.phone_caller.load(Ordering::Relaxed) {
+            return; // started when the phone call ends
+        }
         let t = Instant::now();
         match device_id {
             Some(id) => {
@@ -311,31 +345,39 @@ impl LiveDeviceSwitcher for LiveAudioSwitcher {
         // No speaker source selected: nothing to play, so no render thread
         // either (it would only write silence and report underruns). It is
         // started by `set_virtual_speaker_source` once a source is picked.
-        if self.speaker_capture.lock().unwrap().is_none() {
+        if self.speaker_capture.lock().unwrap().is_none() && !self.phone_caller.load(Ordering::Relaxed) {
             return;
         }
-        let t = Instant::now();
-        let (producer, consumer) = make_ring_buffer(2.0);
-        let started = match device_id.as_deref() {
-            Some(id) => HardwareRender::start_on_device_id(id, consumer, self.speaker_counters.clone()),
-            None => match real_speaker_output(None) {
-                Some(id) => HardwareRender::start_on_device_id(&id, consumer, self.speaker_counters.clone()),
-                None => HardwareRender::start_default(consumer, self.speaker_counters.clone()),
-            },
-        };
-        match started {
-            Ok(render) => {
-                *self.speaker_out_swap.lock().unwrap() = Some(producer);
-                Self::stop_and_replace_render(&self.speaker_render, Some(render));
-                log_switch("call audio output", device_id.as_deref(), t);
+        self.start_speaker_render(device_id);
+    }
+
+    fn set_phone_caller(&self, caller: Option<dsp_core::Consumer<f32>>) -> bool {
+        match caller {
+            Some(c) => {
+                self.stop_app_capture();
+                self.phone_caller.store(true, Ordering::Relaxed);
+                // The cable / driver capture rests during the call: its sound has nowhere to go meanwhile.
+                Self::stop_and_replace_speaker_source(&self.speaker_capture, None);
+                *self.speaker_in_swap.lock().unwrap() = Some(c);
+                let output = self.real_speaker_output_id.lock().unwrap().clone();
+                self.start_speaker_render(output);
+                crate::log_info!("[device] phone call: the caller goes through ClearSpeak's call audio path");
             }
-            Err(e) => {
-                crate::log_error!(
-                    "[clearspeakrt] failed to switch real speaker output live to {device_id:?} \
-                     ({e:#}); the previous speaker output (if any) keeps running."
-                );
+            None => {
+                if !self.phone_caller.swap(false, Ordering::Relaxed) {
+                    return true;
+                }
+                *self.speaker_in_swap.lock().unwrap() = None;
+                *self.speaker_out_swap.lock().unwrap() = None;
+                Self::stop_and_replace_render(&self.speaker_render, None);
+                crate::log_info!("[device] phone call over: call audio path back to its own source");
+                let source = self.speaker_source_id.lock().unwrap().clone();
+                if source.is_some() {
+                    self.set_virtual_speaker_source(source);
+                }
             }
         }
+        true
     }
 
     /// Restarts the monitor render device, reconnecting the mic pipeline
@@ -369,6 +411,9 @@ impl LiveDeviceSwitcher for LiveAudioSwitcher {
     }
 
     fn set_caller_app(&self, pid: Option<u32>) {
+        if self.phone_caller.load(Ordering::Relaxed) {
+            return; // the built-in phone is the call source
+        }
         if self.speaker_capture.lock().unwrap().is_some() {
             self.stop_app_capture();
             return; // a cable or the driver is the call source
@@ -1143,6 +1188,8 @@ pub fn start(
         app_capture: Mutex::new(None),
         caller_from_app: handles.caller_from_app.clone(),
         app_capture_failed: std::sync::atomic::AtomicU32::new(0),
+        phone_caller: std::sync::atomic::AtomicBool::new(false),
+        speaker_source_id: Mutex::new(virtual_speaker_source_id.map(str::to_string)),
         mic_in_swap,
         mic_out_swap,
         monitor_out_swap,

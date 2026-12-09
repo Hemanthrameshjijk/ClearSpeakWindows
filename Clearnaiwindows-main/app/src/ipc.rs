@@ -36,6 +36,8 @@ pub enum ShowMode {
     /// The vertical card shown when the program itself is clicked (switches, devices, and the gear that asks for the
     /// password).
     Card,
+    /// The small incoming-call pop-up by the tray (a phone call rings).
+    Popup,
 }
 
 /// Which real device a [`ClientMsg::SetDevice`] changes.

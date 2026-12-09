@@ -79,13 +79,28 @@ pub struct Inputs<'a> {
     /// Call audio reaches ClearSpeak.
     pub caller_routed: bool,
     pub caller_heard_secs_ago: Option<u32>,
+    /// ClearSpeak's own phone has a call (it knows exactly when calls start, hold and end): it decides over every
+    /// other signal.
+    pub phone: Option<PhoneCall<'a>>,
 }
+
+/// The built-in phone's call this second.
+#[derive(Clone, Copy, Debug)]
+pub struct PhoneCall<'a> {
+    pub number: &'a str,
+    /// Every call is on hold by the agent: the recording pauses.
+    pub held: bool,
+}
+
+/// The app name of the built-in phone's recordings ("<stamp>_call_ClearSpeak-phone_<number>").
+pub const PHONE_APP: &str = "ClearSpeak-phone";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     Vicidial,
     CallerVoice,
     Mic,
+    Phone,
 }
 
 struct Open {
@@ -126,6 +141,19 @@ impl Session {
         if !i.record_calls {
             self.stop(&mut out);
             self.vicidial_seen_ago = None;
+            return out;
+        }
+        if let Some(p) = i.phone {
+            if !self.open.as_ref().is_some_and(|o| o.source == Source::Phone) {
+                self.stop(&mut out);
+                let number = (!p.number.trim().is_empty()).then(|| p.number.trim().to_string());
+                self.start(Source::Phone, PHONE_APP.into(), number, &mut out);
+            }
+            self.set_paused(p.held, &mut out);
+            return out;
+        }
+        if self.open.as_ref().is_some_and(|o| o.source == Source::Phone) {
+            self.stop(&mut out);
             return out;
         }
         if let Some(state) = i.vicidial {
@@ -226,7 +254,8 @@ impl Session {
 
     fn start(&mut self, source: Source, app: String, number: Option<String>, out: &mut Vec<Action>) {
         self.open = Some(Open { source, call_id: None, paused: false, quiet: 0 });
-        let pre_roll_secs = if source == Source::Vicidial { PRE_ROLL_VICIDIAL_S } else { PRE_ROLL_S };
+        // The phone knows the exact moment, like the dialer.
+        let pre_roll_secs = if matches!(source, Source::Vicidial | Source::Phone) { PRE_ROLL_VICIDIAL_S } else { PRE_ROLL_S };
         out.push(Action::Start { app, number, pre_roll_secs });
     }
 
@@ -281,11 +310,12 @@ mod tests {
         vici: Option<AgentState>,
         routed: bool,
         heard: Option<u32>,
+        phone: Option<(String, bool)>,
     }
 
     impl T {
         fn new() -> Self {
-            Self { s: Session::default(), record: true, in_call: false, apps: vec![], vici: None, routed: false, heard: None }
+            Self { s: Session::default(), record: true, in_call: false, apps: vec![], vici: None, routed: false, heard: None, phone: None }
         }
         fn tick(&mut self, events: &[CallEvent]) -> Vec<Action> {
             self.s.tick(&Inputs {
@@ -296,8 +326,30 @@ mod tests {
                 vicidial: self.vici.as_ref(),
                 caller_routed: self.routed,
                 caller_heard_secs_ago: self.heard,
+                phone: self.phone.as_ref().map(|(n, held)| PhoneCall { number: n, held: *held }),
             })
         }
+    }
+
+    #[test]
+    fn built_in_phone_decides() {
+        let mut t = T::new();
+        // A mic call app is also open: the phone still wins while it has a call.
+        t.in_call = true;
+        t.apps = apps(&["clearspeak-engine.exe"]);
+        t.phone = Some(("5550142".into(), false));
+        assert_eq!(
+            t.tick(&[CallEvent::Started { apps: t.apps.clone() }]),
+            [Action::Start { app: PHONE_APP.into(), number: Some("5550142".into()), pre_roll_secs: PRE_ROLL_VICIDIAL_S }]
+        );
+        assert!(t.tick(&[]).is_empty());
+        t.phone = Some(("5550142".into(), true));
+        assert_eq!(t.tick(&[]), [Action::Pause]);
+        t.phone = Some(("5550142".into(), false));
+        assert_eq!(t.tick(&[]), [Action::Resume]);
+        t.phone = None;
+        assert_eq!(t.tick(&[]), [Action::Stop]);
+        assert!(!t.s.recording());
     }
 
     fn start(app: &str, number: Option<&str>) -> Action {

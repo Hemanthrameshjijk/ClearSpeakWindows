@@ -12,6 +12,40 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// The phone's contact groups, in the order the Contacts panel shows them.
+pub const CONTACT_GROUPS: [&str; 3] = ["Supervisors", "Queues", "My team"];
+
+/// One phone contact. `group` is one of [`CONTACT_GROUPS`] (anything else shows under "My team").
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(from = "ContactWire")]
+pub struct PhoneContact {
+    pub name: String,
+    pub number: String,
+    pub group: String,
+}
+
+/// How contacts were written: `[name, number]` before groups, an object since.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ContactWire {
+    Pair(String, String),
+    Full {
+        name: String,
+        number: String,
+        #[serde(default)]
+        group: String,
+    },
+}
+
+impl From<ContactWire> for PhoneContact {
+    fn from(w: ContactWire) -> Self {
+        match w {
+            ContactWire::Pair(name, number) => PhoneContact { name, number, group: CONTACT_GROUPS[2].into() },
+            ContactWire::Full { name, number, group } => PhoneContact { name, number, group },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     /// "RNNoise (between Mic and Virtual Mic)" - default ON.
@@ -275,9 +309,18 @@ pub struct Settings {
     /// Accent conversion switches on while a phone call is connected and back off afterwards. Default ON.
     #[serde(default = "default_true")]
     pub phone_accent_on_calls: bool,
-    /// The Phone tab's contacts: (name, number).
+    /// The phone's contacts (older files kept them as [name, number] pairs; they load into "My team").
     #[serde(default)]
-    pub phone_contacts: Vec<(String, String)>,
+    pub phone_contacts: Vec<PhoneContact>,
+    /// The small window shows the phone (dial pad) instead of the voice controls. Off for older files.
+    #[serde(default)]
+    pub phone_view: bool,
+    /// A pop-up comes up by the tray when a call rings (also with the window closed). Default ON.
+    #[serde(default = "default_true")]
+    pub phone_popup: bool,
+    /// The phone's "Calls & contacts" panel is open beside it.
+    #[serde(default)]
+    pub phone_panel: bool,
     /// Compact ("collapsed") window: a small always-on-top bar with the main switches. Default OFF (full window);
     /// `#[serde(default)]` keeps older files loading.
     #[serde(default)]
@@ -433,6 +476,9 @@ impl Default for Settings {
             phone_auto_sign_in: false,
             phone_accent_on_calls: true,
             phone_contacts: Vec::new(),
+            phone_view: false,
+            phone_popup: true,
+            phone_panel: false,
             compact_mode: false,
             theme_dark: false,
             start_with_windows: false,
@@ -552,6 +598,15 @@ pub fn save(settings: &Settings) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_and_new_contacts_load() {
+        let v: Vec<PhoneContact> = serde_json::from_str(r#"[["Front desk","2001"],{"name":"Queue 1","number":"3001","group":"Queues"}]"#).unwrap();
+        assert_eq!(v[0], PhoneContact { name: "Front desk".into(), number: "2001".into(), group: "My team".into() });
+        assert_eq!(v[1].group, "Queues");
+        let back: Vec<PhoneContact> = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(back, v);
+    }
 
     #[test]
     fn defaults_match_spec() {

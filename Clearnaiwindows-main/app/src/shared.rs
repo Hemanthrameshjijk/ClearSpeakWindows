@@ -171,6 +171,13 @@ pub trait LiveDeviceSwitcher: Send + Sync {
     /// No cable or driver for the call audio: capture what process `pid` plays (per-app capture) as the caller, for
     /// recording and the transcript only. `None` stops it. Ignored while a cable or the driver is the call source.
     fn set_caller_app(&self, _pid: Option<u32>) {}
+    /// A built-in phone call is live: `Some(ring)` makes the phone's callers (48 kHz) the caller path's source, so they
+    /// are cleaned, transcribed, recorded, used as the echo reference and played on the real speaker, like any call
+    /// audio. `None` gives the path back to the cable / driver / call app. False if this switcher cannot (the phone
+    /// then plays the call itself).
+    fn set_phone_caller(&self, _caller: Option<dsp_core::Consumer<f32>>) -> bool {
+        false
+    }
 
     /// Re-enumerates render/capture devices right now. Real hardware
     /// finding: devices are only enumerated once, at process startup
