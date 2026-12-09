@@ -48,6 +48,26 @@ pub fn is_quiet(args: &str) -> bool {
         .any(|f| a.split_whitespace().any(|w| w == *f || (w.starts_with(f) && (f.ends_with('q')) && w.len() <= 4)))
 }
 
+/// ClearSpeak.wxs `UpgradeCode`: every ClearSpeak MSI shares it, whatever its version and product code.
+pub const UPGRADE_CODE: &str = "{09A09C0F-B36C-48E5-B9FE-87AE322B44EA}";
+
+/// The flag the Apps & Features entry passes (`clearspeak-uninstall.exe /uninstall`).
+pub const UNINSTALL_FLAG: &str = "/uninstall";
+
+/// Pure: the arguments without `/uninstall` (any case), the rest (e.g. `/qn`) passed on to msiexec.
+pub fn without_uninstall_flag(args: &str) -> Option<String> {
+    let mut found = false;
+    let rest: Vec<&str> = args
+        .split_whitespace()
+        .filter(|w| {
+            let hit = w.eq_ignore_ascii_case(UNINSTALL_FLAG) || w.eq_ignore_ascii_case("-uninstall");
+            found |= hit;
+            !hit
+        })
+        .collect();
+    found.then(|| rest.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +98,15 @@ mod tests {
         assert!(is_quiet("/passive"));
         assert!(!is_quiet("SERVER=https://q.example"));
         assert!(!is_quiet(""));
+    }
+
+    #[test]
+    fn uninstall_flag() {
+        assert_eq!(without_uninstall_flag("/uninstall").as_deref(), Some(""));
+        assert_eq!(without_uninstall_flag("/Uninstall /qn").as_deref(), Some("/qn"));
+        assert_eq!(without_uninstall_flag("/qn -uninstall").as_deref(), Some("/qn"));
+        assert_eq!(without_uninstall_flag("/qn SERVER=https://q.example"), None);
+        assert_eq!(without_uninstall_flag(""), None);
     }
 
     #[test]

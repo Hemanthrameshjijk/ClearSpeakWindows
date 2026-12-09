@@ -74,9 +74,11 @@ $out = Join-Path $release "ClearSpeak.msi"
 $productCode = "{" + [guid]::NewGuid().ToString().ToUpper() + "}"
 $updater = Join-Path $release "clearspeak-updater.exe"
 if (-not (Test-Path $updater)) { throw "Build clearspeak-updater.exe first (cargo build --release -p clearspeak-app --bins)." }
+$uninstaller = Join-Path $release "clearspeak-setup.exe"
+if (-not (Test-Path $uninstaller)) { throw "Build clearspeak-setup.exe first (cargo build --release -p setup-exe): it is clearspeak-uninstall.exe." }
 $caDll = Join-Path $release "installer_ca.dll"
 if (-not (Test-Path $caDll)) { throw "Build installer_ca.dll first (cargo build --release -p installer-ca)." }
-& $Wix build -arch x64 -ext $UtilExt -ext $UiExt -d "CaDll=$caDll" -d "Version=$version" -d "ProductCode=$productCode" -d "Updater=$updater" -d "Payload=$stage" -d "AppDir=$app" -o $out (Join-Path $PSScriptRoot "ClearSpeak.wxs")
+& $Wix build -arch x64 -ext $UtilExt -ext $UiExt -d "CaDll=$caDll" -d "Version=$version" -d "ProductCode=$productCode" -d "Updater=$updater" -d "Uninstaller=$uninstaller" -d "Payload=$stage" -d "AppDir=$app" -o $out (Join-Path $PSScriptRoot "ClearSpeak.wxs")
 if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 Remove-Item -Force (Join-Path $release "ClearSpeak.wixpdb") -ErrorAction SilentlyContinue
 $mb = [math]::Round((Get-Item $out).Length / 1MB)

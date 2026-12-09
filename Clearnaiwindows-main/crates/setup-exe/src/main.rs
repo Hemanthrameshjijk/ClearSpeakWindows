@@ -11,7 +11,11 @@
 //!    normal setup screens show (or `/qn SERVER=... ENROLL=...` for a silent install), and returns msiexec's exit code;
 //! 5. on a failure shows where the log is; then deletes the unpacked MSI.
 //!
-//! It adds no entry of its own to Apps & Features (the MSI's "ClearSpeak" is the only one, as before).
+//! Uninstall: the MSI installs this same exe, with nothing attached, as `clearspeak-uninstall.exe`, and its Apps &
+//! Features entry runs `clearspeak-uninstall.exe /uninstall`. Removing ClearSpeak from Settings then also asks for the
+//! rights first and repairs TEMP access (the same error 2503 otherwise happens on uninstall). It copies itself to
+//! `%ProgramData%\ClearSpeak\setup\` and runs from there (a running file in Program Files could not be removed), finds
+//! the installed ClearSpeak by the MSI's upgrade code and runs `msiexec /x <product> /L*v ...\uninstall-<time>.log`.
 //!
 //! Attached payload layout: `<exe><msi bytes><u64 LE length of the msi><8 bytes MAGIC>`.
 
@@ -21,7 +25,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use setup_exe::{after_program, is_quiet, payload_from_tail, stamp};
+use setup_exe::{after_program, is_quiet, payload_from_tail, stamp, without_uninstall_flag, UNINSTALL_FLAG, UPGRADE_CODE};
 
 /// Where the attached MSI is in this file: (offset, length). None when nothing is attached.
 fn find_payload(file: &mut File) -> std::io::Result<Option<(u64, u64)>> {
@@ -153,6 +157,134 @@ fn log_reason(log: &Path) -> Option<String> {
         .map(|l| l.trim().chars().take(300).collect())
 }
 
+/// Runs msiexec with this command line (it parses its own: one string, so passed arguments go through unchanged).
+fn msiexec(line: &str) -> std::io::Result<i32> {
+    let mut cmd = std::process::Command::new("msiexec.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(line);
+    }
+    #[cfg(not(windows))]
+    cmd.args(line.split_whitespace());
+    Ok(cmd.status()?.code().unwrap_or(1))
+}
+
+fn log_path(kind: &str) -> PathBuf {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    program_data().join(format!("{kind}-{}.log", stamp(now)))
+}
+
+/// What the person sees after msiexec ends (nothing on success or when they cancelled).
+fn report(code: i32, log: &Path, what: &str, done: &str, say: &dyn Fn(&str, bool)) {
+    match code {
+        0 | 1602 => {}
+        3010 => say(&format!("{done} Restart the PC to finish."), false),
+        _ => {
+            let why = log_reason(log).map(|r| format!("\n\n{r}")).unwrap_or_default();
+            say(&format!("ClearSpeak {what} did not finish (code {code}).{why}\n\nSend this log file to support:\n{}", log.display()), true);
+        }
+    }
+}
+
+/// The product codes of the ClearSpeak MSIs installed on this PC (normally one).
+#[cfg(windows)]
+fn installed_products() -> Vec<String> {
+    #[link(name = "msi")]
+    extern "system" {
+        fn MsiEnumRelatedProductsW(upgrade_code: *const u16, reserved: u32, index: u32, product: *mut u16) -> u32;
+    }
+    let code: Vec<u16> = UPGRADE_CODE.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut found = Vec::new();
+    for index in 0..16 {
+        let mut buf = [0u16; 39];
+        // SAFETY: a NUL-terminated GUID string and a 39-character buffer, the size the API requires.
+        let r = unsafe { MsiEnumRelatedProductsW(code.as_ptr(), 0, index, buf.as_mut_ptr()) };
+        if r != 0 {
+            break;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        found.push(String::from_utf16_lossy(&buf[..n]));
+    }
+    found
+}
+
+#[cfg(not(windows))]
+fn installed_products() -> Vec<String> {
+    Vec::new()
+}
+
+/// Deletes this copy a few seconds after it exits (a running exe cannot delete itself).
+fn delete_me_later(me: &Path) {
+    let mut c = std::process::Command::new("cmd.exe");
+    let line = format!("/d /c ping -n 4 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\"", me.display(), me.parent().unwrap_or(me).display());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.raw_arg(line).creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    c.arg(line);
+    let _ = c.spawn();
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn uninstall(me: &Path, rest: &str, say: &dyn Fn(&str, bool)) -> i32 {
+    let work = program_data().join("setup");
+    let runner = work.join("clearspeak-uninstall.exe");
+    if !same_file(me, &runner) {
+        // Started from the ClearSpeak folder: run a copy outside it, so Windows Installer can remove this file.
+        let started = std::fs::create_dir_all(&work)
+            .and_then(|_| std::fs::copy(me, &runner))
+            .and_then(|_| {
+                let mut c = std::process::Command::new(&runner);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    c.raw_arg(format!("{UNINSTALL_FLAG} {rest}"));
+                }
+                #[cfg(not(windows))]
+                c.arg(UNINSTALL_FLAG);
+                c.spawn()
+            });
+        if started.is_ok() {
+            return 0;
+        }
+        // Could not copy (disk, rights): uninstall from here; Windows then removes this file at the next restart.
+    }
+    if !first_instance() {
+        return 0;
+    }
+    repair_temp_access();
+    let products = installed_products();
+    let mut code = 0;
+    if products.is_empty() {
+        say("ClearSpeak is not installed on this PC.", false);
+    }
+    for product in &products {
+        let log = log_path("uninstall");
+        code = match msiexec(&format!("/x {product} /L*v \"{}\" {rest}", log.display())) {
+            Ok(c) => c,
+            Err(e) => {
+                say(&format!("Could not start Windows Installer: {e}"), true);
+                1
+            }
+        };
+        report(code, &log, "uninstall", "ClearSpeak is removed.", say);
+        if code != 0 && code != 3010 {
+            break;
+        }
+    }
+    if same_file(me, &runner) {
+        delete_me_later(me);
+    }
+    code
+}
+
 fn main() {
     let args = passed_arguments();
     let quiet = is_quiet(&args);
@@ -161,9 +293,6 @@ fn main() {
             message(text, error);
         }
     };
-    if !first_instance() {
-        return;
-    }
     let me = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -178,10 +307,16 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let Ok(Some((start, len))) = find_payload(&mut src) else {
-        say("This setup file is incomplete (no ClearSpeak installer inside). Download it again.", true);
-        std::process::exit(1);
-    };
+    let payload = find_payload(&mut src).ok().flatten();
+    // `/uninstall`, or the exe with nothing attached (clearspeak-uninstall.exe started by hand): remove ClearSpeak.
+    if let Some(rest) = without_uninstall_flag(&args).or_else(|| payload.is_none().then(|| args.clone())) {
+        drop(src);
+        std::process::exit(uninstall(&me, &rest, &say));
+    }
+    let Some((start, len)) = payload else { unreachable!() };
+    if !first_instance() {
+        return;
+    }
 
     repair_temp_access();
 
@@ -196,20 +331,9 @@ fn main() {
     }
     drop(src);
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let log = base.join(format!("install-{}.log", stamp(now)));
-    // msiexec parses its own command line: build it as one string so the arguments given to this exe pass unchanged.
-    let line = format!("/i \"{}\" /L*v \"{}\" {}", msi.display(), log.display(), args);
-    let mut cmd = std::process::Command::new("msiexec.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.raw_arg(&line);
-    }
-    #[cfg(not(windows))]
-    cmd.args(line.split_whitespace());
-    let code = match cmd.status() {
-        Ok(s) => s.code().unwrap_or(1),
+    let log = log_path("install");
+    let code = match msiexec(&format!("/i \"{}\" /L*v \"{}\" {}", msi.display(), log.display(), args)) {
+        Ok(c) => c,
         Err(e) => {
             let _ = std::fs::remove_file(&msi);
             say(&format!("Setup could not start Windows Installer: {e}"), true);
@@ -218,17 +342,6 @@ fn main() {
     };
     let _ = std::fs::remove_file(&msi);
     let _ = std::fs::remove_dir(&work);
-    match code {
-        0 | 1602 => {}
-        3010 => say("ClearSpeak is installed. Restart the PC to finish.", false),
-        _ => {
-            let why = log_reason(&log).map(|r| format!("\n\n{r}")).unwrap_or_default();
-            say(
-                &format!("ClearSpeak setup did not finish (code {code}).{why}\n\nSend this log file to support:\n{}", log.display()),
-                true,
-            );
-        }
-    }
+    report(code, &log, "setup", "ClearSpeak is installed.", &say);
     std::process::exit(code);
 }
-

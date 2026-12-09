@@ -40,6 +40,9 @@
     <Property Id="ARPPRODUCTICON" Value="ClearSpeakIcon" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPURLINFOABOUT" Value="https://clearspeak.quantanex.io" />
+    <!-- Windows Installer's own Apps & Features entry is hidden: the "ClearSpeak" entry of component Uninstaller
+         replaces it, so uninstalling from Settings gets administrator rights first (error 2503). -->
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
     <Property Id="DESKTOP_SHORTCUT" Value="1" />
     <Property Id="AUTOSTART" Secure="yes" />
     <Property Id="SERVER" Secure="yes" />
@@ -303,6 +306,26 @@
                               RestartServiceDelayInSeconds="60" ResetPeriodInDays="1" />
         </ServiceInstall>
         <ServiceControl Id="UpdaterControl" Name="ClearSpeakUpdater" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+
+      <!-- Apps & Features entry. clearspeak-uninstall.exe is ClearSpeak-Setup.exe with no MSI attached
+           (crates/setup-exe): it asks for administrator rights, repairs TEMP access and runs msiexec /x with a log in
+           %ProgramData%\ClearSpeak. IT tools can still remove the product by its product code (msiexec /x). -->
+      <Component Id="Uninstaller" Directory="INSTALLFOLDER" Guid="4F0C7A2E-9B13-4D85-A6E1-2C8B5D9F3E70">
+        <File Id="UninstallExe" Source="$(var.Uninstaller)" Name="clearspeak-uninstall.exe" KeyPath="yes" />
+        <RegistryKey Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\ClearSpeakMsi" ForceDeleteOnUninstall="yes">
+          <RegistryValue Name="DisplayName" Value="ClearSpeak" Type="string" />
+          <RegistryValue Name="DisplayVersion" Value="$(var.Version)" Type="string" />
+          <RegistryValue Name="Publisher" Value="ClearSpeak" Type="string" />
+          <RegistryValue Name="DisplayIcon" Value="[INSTALLFOLDER]clearspeak.exe" Type="string" />
+          <RegistryValue Name="InstallLocation" Value="[INSTALLFOLDER]" Type="string" />
+          <RegistryValue Name="URLInfoAbout" Value="https://clearspeak.quantanex.io" Type="string" />
+          <RegistryValue Name="UninstallString" Value="&quot;[INSTALLFOLDER]clearspeak-uninstall.exe&quot; /uninstall" Type="string" />
+          <RegistryValue Name="QuietUninstallString" Value="&quot;[INSTALLFOLDER]clearspeak-uninstall.exe&quot; /uninstall /qn" Type="string" />
+          <RegistryValue Name="ProductCode" Value="[ProductCode]" Type="string" />
+          <RegistryValue Name="NoModify" Value="1" Type="integer" />
+          <RegistryValue Name="NoRepair" Value="1" Type="integer" />
+        </RegistryKey>
       </Component>
 
       <!-- The NSIS uninstaller run in place cannot delete itself. -->
