@@ -4480,6 +4480,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "setup-exe"
+version = "0.3.7"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

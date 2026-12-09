@@ -1,0 +1,19 @@
+#include <winver.h>
+1 ICON "../../app/assets/clearspeak.ico"
+1 24 "setup.manifest"
+1 VERSIONINFO
+FILEVERSION 0,0,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "ProductName", "ClearSpeak"
+      VALUE "FileDescription", "ClearSpeak Setup"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

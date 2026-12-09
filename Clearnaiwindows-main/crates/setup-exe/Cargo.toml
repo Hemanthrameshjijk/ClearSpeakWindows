@@ -1,0 +1,10 @@
+[package]
+name = "setup-exe"
+version.workspace = true
+edition.workspace = true
+description = "ClearSpeak-Setup.exe: the MSI with administrator rights from the start, TEMP access repaired and an install log (Windows Installer error 2503)"
+
+[[bin]]
+name = "clearspeak-setup"
+path = "src/main.rs"
+
